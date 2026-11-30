@@ -984,6 +984,74 @@ def test_cuda_zigzag_layout_and_indices_match_oracles(
         assert torch.equal(lengths, reference_lengths)
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_cuda_packed_zigzag_window_and_compressed_keys_replay(rank):
+    """Decode actual CuTe indices into global token/block IDs and compare every slot."""
+    _require_cute_cuda()
+    # Distinct document sizes, an empty metadata slot, and a padded tail in each document.
+    boundaries = [0, 8, 8, 264, 392]
+    real_lengths = [7, 0, 251, 126]
+    cp_size, ratio, window = 2, 128, 5
+    total = boundaries[-1]
+    cu = torch.tensor(boundaries, dtype=torch.int32, device="cuda")
+    real_cu = torch.tensor([0, 7, 7, 258, 384], dtype=torch.int32, device="cuda")
+    layout = cp_utils.build_packed_zigzag_layout(
+        boundaries, rank, cp_size, total // cp_size, ratio, ratio, cu.device
+    )
+    compressor = layout.compressor_layout
+
+    # [halo for each segment | local query rows | rank-major compressed blocks].
+    # Compressed blocks 0 and 1 finish on ranks 1 and 0 in the 256-row doc;
+    # block 2 finishes on rank 0 in the 128-row doc. Both ranks send two slots.
+    halo, local, expected, padding = [], [], [], []
+    first_block = 0
+    for start, stop, real_len in zip(boundaries[:-1], boundaries[1:], real_lengths):
+        chunk = (stop - start) // (2 * cp_size)
+        for virtual_rank in (rank, 2 * cp_size - 1 - rank):
+            first = start + virtual_rank * chunk
+            if chunk:
+                halo.extend(range(max(start, first - ratio), first))
+            for row in range(first, first + chunk):
+                local.append(row)
+                padding.append(row - start >= real_len)
+                keys = list(range(max(start, row - window + 1), row + 1))
+                visible_blocks = (row - start + 1) // ratio
+                keys.extend(range(total + first_block, total + first_block + visible_blocks))
+                expected.append(keys)
+        first_block += (stop - start) // ratio
+    # Mark the unused compressed slot differently from an invalid top-k padding slot.
+    physical_to_logical = torch.tensor(halo + local + [total + 1, total + 2, total, -2])
+    assert compressor.seq_to_rank_row.tolist() == [2, 0, 1]
+    assert layout.recv_order.numel() == len(halo)
+
+    def run():
+        ids, lengths, _, mask = thd_layout_kernels.build_attention_indices(
+            cu,
+            0,
+            len(local),
+            ratio,
+            window,
+            ratio,
+            2,
+            cu_seqlens_compressed=compressor.cu_seqlens_compressed,
+            seq_to_rank_row=compressor.seq_to_rank_row,
+            compressed_rows=4,
+            packed_row_geometry=layout.row_geometry,
+            packed_halo_rows=len(halo),
+            cu_seqlens_unpadded=real_cu,
+            output_alignment=8,
+        )
+        return ids.cpu(), lengths.cpu(), mask.cpu()
+
+    ids, lengths, mask = run()
+    for actual, original in zip(run(), (ids, lengths, mask)):
+        assert torch.equal(actual, original)
+    assert torch.equal(mask, torch.tensor(padding))
+    assert lengths.tolist() == [len(row) for row in expected]
+    decoded = physical_to_logical[ids.clamp_min(0).long()].masked_fill(ids < 0, -1)
+    assert decoded.tolist() == [row + [-1] * (ids.size(1) - len(row)) for row in expected]
+
+
 def test_cuda_contiguous_attention_indices_unchanged():
     """Without segment args the kernel reproduces the one-segment oracle exactly."""
     _require_cute_cuda()
