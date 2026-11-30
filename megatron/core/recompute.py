@@ -1,6 +1,5 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 from contextlib import nullcontext
-from contextvars import ContextVar
 from typing import List, Optional, Set, Tuple, Union
 
 from torch import Tensor
@@ -16,29 +15,6 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.transformer.utils import precision_aware_checkpoint
 from megatron.core.utils import make_viewless_tensor
-
-# The checkpoint closure owns these tensors; neither the module nor reusable packed metadata
-# can keep a preceding microbatch's selection alive or accidentally serve it to another.
-_CHECKPOINT_TOPK_CACHE = ContextVar("checkpoint_topk_cache", default=None)
-
-
-def current_checkpoint_topk_cache():
-    """The current full-layer checkpoint's own top-k selections, or None outside it."""
-    return _CHECKPOINT_TOPK_CACHE.get()
-
-
-def with_checkpoint_topk_cache(function):
-    """Bind a private per-layer cache to both invocations of one reentrant checkpoint."""
-    selections = {}
-
-    def checkpoint_call(*args, **kwargs):
-        token = _CHECKPOINT_TOPK_CACHE.set(selections)
-        try:
-            return function(*args, **kwargs)
-        finally:
-            _CHECKPOINT_TOPK_CACHE.reset(token)
-
-    return checkpoint_call
 
 
 def checkpointed_forward(
@@ -297,8 +273,12 @@ def checkpointed_forward(
             input_ids,
         )
         if use_checkpoint:
-            if getattr(self.config, "ernie_reuse_checkpoint_topk", False):
-                cf = with_checkpoint_topk_cache(cf)
+            # A custom stack config may wrap one checkpoint closure. The checkpoint engine
+            # invokes that same callable for forward and replay, with independent closures
+            # for other chunks and microbatches.
+            wrap = getattr(self.config, "wrap_full_recompute", None)
+            if wrap is not None:
+                cf = wrap(cf)
             hidden_states, context = precision_aware_checkpoint(
                 cf,
                 self.config,
