@@ -684,7 +684,6 @@ The same patch is included when building the ARM64 development image with
 `--build-arg MOK_COMMIT=ee7bdaba515fd3d557105d71809ec74cd523d5a1`.
 Set `max_local_tokens` in `moe_megakernel_backend_config` to the largest
 physical input row count per EP rank per microbatch, after sharding and padding.
-For the 256K, CP16, TP1, MBS1 example below, the limit is 16,384.
 Each rank reserves that capacity on first use. Dispatch, combine, and backward
 use the current row count, which must match on all ranks of the EP group for
 each call. Inputs exceeding the configured limit raise an error. The kernel's
@@ -698,37 +697,10 @@ torchrun --standalone --nproc-per-node=4 -m pytest -q \
   tests/unit_tests/transformer/moe/test_mok_virtual_experts.py
 ```
 
-The following MCore model settings specify the BF16 ERNIE 5.5 geometry for the [companion Megatron-Bridge recipe](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000). On 64 GPUs, TP1/PP1 and CP16 give four independent data replicas. With one packed row per replica per microbatch and GBS32, each optimizer update accumulates eight microbatches. Supply a 262,144-token packed row and set the Bridge data configuration to the same sequence length. For multi-document zigzag, pad each document to a multiple of 32 tokens (twice the CP size) and set the packed-document limit to the actual number of documents.
-
-```yaml
-bf16: true
-seq_length: 262144
-tensor_model_parallel_size: 1
-pipeline_model_parallel_size: 1
-context_parallel_size: 16
-expert_model_parallel_size: 64
-expert_tensor_parallel_size: 1
-cp_partition_mode: zigzag
-dsv4_cp_zigzag: true
-cuda_graph_impl: none
-moe_router_dtype: fp32
-moe_grouped_gemm: true
-gradient_accumulation_fusion: true
-moe_token_dispatcher_type: flex
-moe_flex_dispatcher_backend: hybridep
-moe_megakernel_backend: mok
-moe_megakernel_backend_config:
-  max_local_tokens: 16384
-  macrobatch_size: 16384
-  schedule_capacity_multiplier: 0.5
-moe_virtual_expert_load_balance: true
-recompute_granularity: full
-recompute_method: uniform
-recompute_num_layers: 2
-```
-
-Set `moe_virtual_expert_load_balance: false` for owner-only MoK. Both modes support the two-symbol full checkpoint in this eager BF16 configuration. In a split hybrid stack, an attention symbol and the next FFN symbol then share one saved checkpoint input. The attention branch releases its normalization manager as soon as the offload group has committed the branch output.
-
+Set `moe_megakernel_backend="mok"` and `moe_virtual_expert_load_balance=True`
+to use the standalone MoK replica transport. Set the latter to `False` for
+owner-only execution. The [Megatron-Bridge packed training example](https://github.com/jingqiny-99/Megatron-Bridge/blob/d45d00f0a960fe0782f83b9a254db26c1d2b2691/examples/models/ernie55/README-256k.md)
+provides a complete model configuration, checkpoint, data preparation, and launch instructions.
 
 Wgrad GEMMs accumulate in FP32. The destination `main_grad` dtype selects the reduction-store
 precision: FP32 retains FP32 contributions, while BF16 rounds each contribution before adding it
