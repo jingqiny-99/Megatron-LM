@@ -679,9 +679,7 @@ MOK_ARCH=SM103 bash docker/common/install_mok.sh \
   ee7bdaba515fd3d557105d71809ec74cd523d5a1 "$(mktemp -d)"
 ```
 
-For this revision the installer applies the bundled variable-length workspace patch.
-The same patch is included when building the ARM64 development image with
-`--build-arg MOK_COMMIT=ee7bdaba515fd3d557105d71809ec74cd523d5a1`.
+A standalone MoK build with bounded workspace support also accepts a capacity.
 Set `max_local_tokens` in `moe_megakernel_backend_config` to the largest
 physical input row count per EP rank per microbatch, after sharding and padding.
 Each rank reserves that capacity on first use. Dispatch, combine, and backward
@@ -699,8 +697,8 @@ torchrun --standalone --nproc-per-node=4 -m pytest -q \
 
 Set `moe_megakernel_backend="mok"` and `moe_virtual_expert_load_balance=True`
 to use the standalone MoK replica transport. Set the latter to `False` for
-owner-only execution. The [Megatron-Bridge packed training example](https://github.com/jingqiny-99/Megatron-Bridge/blob/d45d00f0a960fe0782f83b9a254db26c1d2b2691/examples/models/ernie55/README-256k.md)
-provides a complete model configuration, checkpoint, data preparation, and launch instructions.
+owner-only execution. See the [Megatron-Bridge training example](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000)
+for the optional workspace backport, model configuration, and launch instructions.
 
 Wgrad GEMMs accumulate in FP32. The destination `main_grad` dtype selects the reduction-store
 precision: FP32 retains FP32 contributions, while BF16 rounds each contribution before adding it
