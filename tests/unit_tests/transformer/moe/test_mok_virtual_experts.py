@@ -100,7 +100,11 @@ def test_mok_replicas_reduce_bf16_gradients_on_their_logical_owners(monkeypatch)
     ):
         pytest.skip("requires four SM100/SM103 GPUs in one NVLink domain")
     functional = pytest.importorskip("mok.functional")
+    from megatron.core.transformer.moe.megakernel.mok import package
     from megatron.core.transformer.moe.mok_virtual_experts import MoKVirtualExperts
+
+    # Keep the owner-only control on the same standalone MoK kernels as the replica run.
+    monkeypatch.setattr(package, "cutemok_available", lambda: False)
 
     counts = []
     plan = MoKVirtualExperts.plan

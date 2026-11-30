@@ -4068,7 +4068,9 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.moe_virtual_expert_load_balance:
             if self.moe_megakernel_backend == "cutemok":
-                raise ValueError("CuteMoK does not support MoonEP (moe_virtual_expert_load_balance)")
+                raise ValueError(
+                    "CuteMoK does not support MoonEP (moe_virtual_expert_load_balance)"
+                )
             mok = self.moe_megakernel_backend == "mok"
             MAX_VIRTUAL_EXPERT_EP_SIZE = 64
 

@@ -85,12 +85,13 @@ def test_mok_rejects_other_tanh_clamp_spellings(overrides):
         _mok_config(**overrides)
 
 
-def _backend(monkeypatch, **activation):
+def _backend(monkeypatch, *, backend_options=None, **overrides):
     """Build the real adapter around a stand-in ``mok`` package (no MOK build needed)."""
     package = ModuleType("mok")
     functional = ModuleType("mok.functional")
     functional.MoKConfig = lambda **kwargs: SimpleNamespace(**kwargs)
     package.functional = functional
+    package.ops = SimpleNamespace()
     monkeypatch.setitem(sys.modules, "mok", package)
     monkeypatch.setitem(sys.modules, "mok.functional", functional)
     experts = torch.nn.Module()
@@ -120,8 +121,8 @@ def _backend(monkeypatch, **activation):
         fp8_recipe=None,
         fp8_param=False,
         moe_single_grouped_weight=False,
-        moe_megakernel_backend_config={"shared_expert_mode": "native"},
-        **activation,
+        moe_megakernel_backend_config={"shared_expert_mode": "native", **(backend_options or {})},
+        **overrides,
     )
     return mok_backend.MoKMegakernel(config, object(), experts, None, 2)
 
@@ -144,3 +145,46 @@ def _backend(monkeypatch, **activation):
 )
 def test_backend_passes_situ_beta_for_either_spelling(monkeypatch, activation, situ_beta):
     assert _backend(monkeypatch, **activation).situ_beta == situ_beta
+
+
+@pytest.mark.parametrize(
+    "backend, virtual_experts, options, expect_cutemok",
+    [
+        ("mok", False, {}, True),
+        ("mok", False, {"max_local_tokens": None}, True),
+        ("mok", True, {}, False),
+        ("mok", False, {"max_local_tokens": 1024}, False),
+        ("cutemok", False, {}, True),
+    ],
+)
+def test_mok_selects_backend_for_requested_options(
+    monkeypatch, backend, virtual_experts, options, expect_cutemok
+):
+    from megatron.core.transformer.moe.megakernel.mok import package
+
+    monkeypatch.setattr(package, "cutemok_available", lambda: True)
+    api = SimpleNamespace(CuteMoKConfig=lambda: SimpleNamespace())
+    monkeypatch.setattr(mok_backend, "cutemok_api", lambda: api)
+    module = _backend(
+        monkeypatch,
+        backend_options=options,
+        activation_func=F.silu,
+        moe_megakernel_backend=backend,
+        moe_virtual_expert_load_balance=virtual_experts,
+    )
+    assert (module.cutemok is api) == expect_cutemok
+    assert (module.virtual_layout is not None) == virtual_experts
+    if options.get("max_local_tokens") is not None:
+        assert module.mok_config.max_local_tokens == options["max_local_tokens"]
+
+
+@pytest.mark.parametrize("virtual, capacity", [(True, None), (False, 1024)])
+def test_explicit_cutemok_rejects_standalone_options(monkeypatch, virtual, capacity):
+    with pytest.raises(ValueError, match="require the 'mok' backend"):
+        _backend(
+            monkeypatch,
+            backend_options={"max_local_tokens": capacity},
+            activation_func=F.silu,
+            moe_megakernel_backend="cutemok",
+            moe_virtual_expert_load_balance=virtual,
+        )

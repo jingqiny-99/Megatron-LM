@@ -67,7 +67,16 @@ class MoKMegakernel(MegakernelBackend):
         # "mok" (deprecated; runs as "cutemok" when available): our MCore-integration version of
         # MOK: https://github.com/QiZhangNV/mixture-of-kittens/tree/qizhang/mcore-integration
         backend = getattr(config, "moe_megakernel_backend", None)
-        self._use_cutemok = resolve_mok_backend(backend) == "cutemok"
+        _, backend_options = split_megakernel_backend_config(config)
+        virtual_experts = getattr(config, "moe_virtual_expert_load_balance", False)
+        # MoonEP uses the standalone package's symmetric transport and split-weight tables.
+        # Its patched workspace also implements the max_local_tokens capacity contract.
+        requires_standalone = virtual_experts or backend_options.get("max_local_tokens") is not None
+        if requires_standalone and backend == "cutemok":
+            raise ValueError("MoK virtual experts and max_local_tokens require the 'mok' backend")
+        self._use_cutemok = not requires_standalone and resolve_mok_backend(backend) == "cutemok"
+        if self._use_cutemok:
+            backend_options.pop("max_local_tokens", None)
         try:
             if self._use_cutemok:
                 MoKConfig = cutemok_api().CuteMoKConfig
@@ -79,7 +88,7 @@ class MoKMegakernel(MegakernelBackend):
                 "(cudnn.moe_ep.cutemok, NVIDIA/cudnn-frontend#2767); see the CuTe MoK "
                 "installation instructions in megatron/core/transformer/moe/README.md"
                 if self._use_cutemok
-                else "moe_megakernel_backend='mok' requires cuDNN frontend with CuTe MoK or the "
+                else "The selected standalone MoK backend requires the "
                 "MCore integration fork of mixture-of-kittens; see the MOK installation "
                 "instructions in megatron/core/transformer/moe/README.md"
             ) from exc
@@ -123,7 +132,6 @@ class MoKMegakernel(MegakernelBackend):
             config.fp8 is not None and config.fp8_recipe == "mxfp8" and config.fp8_param
         )
         self.native_single_grouped_weights = bool(config.moe_single_grouped_weight)
-        _, backend_options = split_megakernel_backend_config(config)
         try:
             self.mok_config = MoKConfig(**backend_options)
         except TypeError as exc:
@@ -188,9 +196,7 @@ class MoKMegakernel(MegakernelBackend):
         self._routed_weight_view_cache = None
         self._split_main_grad_descriptor_cache = None
         self.virtual_layout = (
-            MoKVirtualLayout(config, ep_group, num_local_experts)
-            if getattr(config, "moe_virtual_expert_load_balance", False)
-            else None
+            MoKVirtualLayout(config, ep_group, num_local_experts) if virtual_experts else None
         )
 
     @property
