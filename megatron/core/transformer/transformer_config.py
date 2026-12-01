@@ -4067,11 +4067,7 @@ class TransformerConfig(ModelParallelConfig):
             ), "moe_shortcut_parallel requires MoE to be enabled (num_moe_experts > 0)"
 
         if self.moe_virtual_expert_load_balance:
-            if self.moe_megakernel_backend == "cutemok":
-                raise ValueError(
-                    "CuteMoK does not support MoonEP (moe_virtual_expert_load_balance)"
-                )
-            mok = self.moe_megakernel_backend == "mok"
+            mok = self.moe_megakernel_backend in ("mok", "cutemok")
             MAX_VIRTUAL_EXPERT_EP_SIZE = 64
 
             def require(condition: bool, message: str) -> None:
@@ -4102,6 +4098,9 @@ class TransformerConfig(ModelParallelConfig):
                 # The planner runs after the logical router. MoK owns dispatch,
                 # materializes no TE expert slots, and consumes logical router bias normally.
                 required_values["cuda_graph_impl"] = "none"
+                if self.moe_megakernel_backend == "cutemok":
+                    # The CuTe replica descriptors below use BF16 views in both directions.
+                    required_values["fp8"] = None
             else:
                 required_values.update(
                     {
