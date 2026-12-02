@@ -82,7 +82,9 @@ class DenseOwnerGradients:
     the results while the default stream runs the next backward operators.
     """
 
-    def __init__(self, buffers, group, average):
+    def __init__(self, buffers, group, average, check_for_nan=False):
+        self.check_for_nan = check_for_nan
+        self.local_norms = []
         self.rank = group.rank()
         self.world = group.size()
         self.group = group
@@ -119,6 +121,7 @@ class DenseOwnerGradients:
         self.ready_buckets = 0
         self.microbatches = 0
         self.max_pending = 0
+        self.max_packed_bytes = 0
 
     def stats(self):
         """Physical allocation and scheduling counters on this rank, per optimizer step."""
@@ -132,6 +135,7 @@ class DenseOwnerGradients:
             launched_during_backward=self.ready_buckets,
             microbatches=self.microbatches,
             max_pending_buckets=self.max_pending,
+            max_comm_pack_bytes=self.max_packed_bytes,
         )
 
     def reset(self):
@@ -144,6 +148,8 @@ class DenseOwnerGradients:
                 s.local_gradient.zero_()
         self.initialized = True
         self.finalized = False
+        self.max_packed_bytes = 0
+        self.local_norms.clear()
         self.peak_work_bytes = self.live_work_bytes
         self.launched_buckets = self.ready_buckets = self.microbatches = self.max_pending = 0
 
@@ -225,6 +231,10 @@ class DenseOwnerGradients:
             state.working = None
         self.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.stream):
+            if self.check_for_nan:
+                # Detect bad values at the producer, before scaling/reduction. Defer
+                # the host/rerun check to the GA fence to preserve backward overlap.
+                self.local_norms.append(torch.stack(torch._foreach_norm(refs)).amax())
             for idx, grad in zip(bucket, refs):
                 scale = self.states[idx].scale
                 if scale != 1.0:
@@ -232,16 +242,42 @@ class DenseOwnerGradients:
             # Equal, adjacent slices of a large Adam matrix can use one
             # reduce-scatter without packing or replicating temporary storage.
             sizes = [sum(t.numel() for t in by_rank.get(r, ())) for r in range(self.world)]
-            if self.world > 1 and min(sizes) == max(sizes):
-                pieces = [v for r in range(self.world) for v in by_rank[r]]
-                if len(refs) == 1:
+            width = max(sizes)
+            if self.world > 1 and width * self.world <= 2 * sum(sizes):
+                # The vocab matrix often straddles Adam's bucket-aligned owner
+                # boundaries. Padding preserves the exact owner split with one NCCL
+                # call. If already aligned, the contiguous source goes directly to NCCL.
+                local_offset = 0
+                if len(refs) == 1 and min(sizes) == width:
                     source = refs[0]
+                elif (
+                    len(refs) == 1
+                    and len(by_rank) > 1
+                    and all(sizes[r] == width for r in range(min(by_rank) + 1, max(by_rank)))
+                ):
+                    first = min(by_rank)
+                    first_gap = width - sizes[first]
+                    prefix = first * width + first_gap
+                    suffix = self.world * width - prefix - refs[0].numel()
+                    source = torch.nn.functional.pad(refs[0], (prefix, suffix))
+                    if self.rank == first:
+                        local_offset = first_gap
+                    self.max_packed_bytes = max(self.max_packed_bytes, source.numel() * 4)
                 else:
-                    source = torch.cat(pieces)
-                result = source.new_empty(sizes[self.rank])
+                    source = refs[0].new_empty(self.world * width)
+                    for owner in range(self.world):
+                        pieces = by_rank.get(owner, [])
+                        start = owner * width
+                        for piece in pieces:
+                            source.narrow(0, start, piece.numel()).copy_(piece)
+                            start += piece.numel()
+                        source.narrow(0, start, width - sizes[owner]).zero_()
+                    self.max_packed_bytes = max(self.max_packed_bytes, source.numel() * 4)
+                result = source.new_empty(width)
                 dist.reduce_scatter_tensor(
                     result, source, op=self.op, group=self.group, async_op=True
                 ).wait()
+                result = result.narrow(0, local_offset, sizes[self.rank])
             else:
                 result = None
                 for owner, pieces in sorted(by_rank.items()):
@@ -280,6 +316,20 @@ class DenseOwnerGradients:
         self.end_microbatch()
         while self.pending:
             self._retire()
+        if self.local_norms:
+            from megatron.core.rerun_state_machine import get_rerun_state_machine
+
+            maximum = torch.stack(self.local_norms).amax()
+            rerun = get_rerun_state_machine()
+            for reject, reason in ((torch.isnan, "NaN"), (torch.isinf, "Inf")):
+                rerun.validate_result(
+                    result=maximum,
+                    rejection_func=reject,
+                    message=f"found {reason} in local FP32 dense gradient norm before owner reduction",
+                    tolerance=0.001,
+                    fatal=True,
+                )
+            self.local_norms.clear()
         self.finalized = True
 
     def scale(self, factor):

@@ -121,7 +121,7 @@ class DistributedDataParallel(_BaseDataParallel):
                 config.gtp_weight_remat_size != 1 or getattr(config, "flextron", False)):
                 raise ValueError("Owner-sharded gradients require one optimizer domain, TP1/PP1, "
                                  "eager gradients and independent parameter storage")
-            if ddp_config.check_for_nan_in_grad or ddp_config.check_for_large_grads:
+            if ddp_config.check_for_large_grads:
                 raise ValueError("Replicated pre-collective bucket norm checks require replicated gradients")
 
         if ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
@@ -498,7 +498,8 @@ class DistributedDataParallel(_BaseDataParallel):
         self.dense_owner_gradients = None
         if ddp_config.shard_dense_gradients_to_optimizer_owners:
             self.dense_owner_gradients = DenseOwnerGradients(
-                self.buffers, self.intra_dp_cp_group, ddp_config.average_in_collective
+                self.buffers, self.intra_dp_cp_group, ddp_config.average_in_collective,
+                check_for_nan=ddp_config.check_for_nan_in_grad,
             )
 
         # Delete references to weight_tensor if they exist since we don't want two parameter copies
