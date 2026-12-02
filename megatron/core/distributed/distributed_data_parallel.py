@@ -113,6 +113,13 @@ class DistributedDataParallel(_BaseDataParallel):
         config: TransformerConfig, ddp_config: DistributedDataParallelConfig
     ) -> None:
         """Validate resolved buffer policy and model settings before wrapper setup."""
+        if ddp_config.dense_owner_reduce_coalesce_window < 0:
+            raise ValueError("dense_owner_reduce_coalesce_window must be nonnegative")
+        if (
+            ddp_config.dense_owner_reduce_coalesce_window
+            and not ddp_config.shard_dense_gradients_to_optimizer_owners
+        ):
+            raise ValueError("Dense owner Reduce coalescing requires owner-sharded dense gradients")
         if ddp_config.shard_dense_gradients_to_optimizer_owners:
             if (ddp_config.num_distributed_optimizer_instances != 1 or
                 ddp_config.overlap_param_gather or ddp_config.grad_buffer_offload or
@@ -500,6 +507,7 @@ class DistributedDataParallel(_BaseDataParallel):
             self.dense_owner_gradients = DenseOwnerGradients(
                 self.buffers, self.intra_dp_cp_group, ddp_config.average_in_collective,
                 check_for_nan=ddp_config.check_for_nan_in_grad,
+                coalesce_window=ddp_config.dense_owner_reduce_coalesce_window,
             )
 
         # Delete references to weight_tensor if they exist since we don't want two parameter copies

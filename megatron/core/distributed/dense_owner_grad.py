@@ -82,8 +82,14 @@ class DenseOwnerGradients:
     the results while the default stream runs the next backward operators.
     """
 
-    def __init__(self, buffers, group, average, check_for_nan=False):
+    def __init__(self, buffers, group, average, check_for_nan=False, coalesce_window=0):
         self.check_for_nan = check_for_nan
+        self.coalesce_window = coalesce_window
+        self.small_writes = None
+        self.small_flushes = None
+        self.small_reduce_inputs = 0
+        self.small_reduce_calls = 0
+        self.coalescing_buffer_bytes = 0
         self.local_norms = []
         self.rank = group.rank()
         self.world = group.size()
@@ -136,6 +142,9 @@ class DenseOwnerGradients:
             microbatches=self.microbatches,
             max_pending_buckets=self.max_pending,
             max_comm_pack_bytes=self.max_packed_bytes,
+            small_reduce_inputs_per_microbatch=self.small_reduce_inputs,
+            small_reduce_calls_per_microbatch=self.small_reduce_calls,
+            coalescing_buffer_bytes=self.coalescing_buffer_bytes,
         )
 
     def reset(self):
@@ -206,6 +215,70 @@ class DenseOwnerGradients:
             elements += size
         if members:
             self.buckets.append(members)
+        if self.coalesce_window and self.world > 1:
+            self._plan_small_reduces()
+
+    def _use_reduce_scatter(self, width, total):
+        return self.world > 1 and width * self.world <= 2 * total
+
+    def _plan_small_reduces(self):
+        """Assign reusable pack slices using the common bucket and optimizer-owner order."""
+        windows = []
+        max_elements = 0
+        for first in range(0, len(self.buckets), self.coalesce_window):
+            packets = defaultdict(list)
+            end = min(first + self.coalesce_window, len(self.buckets))
+            for bucket_id in range(first, end):
+                shards = defaultdict(list)
+                sizes = defaultdict(int)
+                for idx in self.buckets[bucket_id]:
+                    for owner, _, length in self.states[idx].spans:
+                        shards[owner].append((idx, length))
+                        sizes[owner] += length
+                if self._use_reduce_scatter(max(sizes.values()), sum(sizes.values())):
+                    continue
+                for owner, size in sizes.items():
+                    if size * 4 <= 1024 * 1024:
+                        packets[owner].append((bucket_id, shards[owner], size))
+                        self.small_reduce_inputs += 1
+
+            self.small_reduce_calls += len(packets)
+            groups = [(owner, group) for owner, group in sorted(packets.items()) if len(group) > 1]
+            elements = sum(size for _, group in groups for _, _, size in group)
+            max_elements = max(max_elements, elements)
+            windows.append(groups)
+
+        if not max_elements:
+            return
+        self.small_writes = [{} for _ in self.buckets]
+        self.small_flushes = [[] for _ in self.buckets]
+        self.coalescing_buffer_bytes = max_elements * 4
+        # All writes, collectives and owner adds run on self.stream. The next window
+        # reuses the same arena only after the previous window's owner adds.
+        with torch.cuda.stream(self.stream):
+            arena = torch.empty(
+                max_elements, device=self.states[0].param.device, dtype=torch.float32
+            )
+        for groups in windows:
+            offset = 0
+            for owner, group in groups:
+                start = offset
+                targets = []
+                reduced = []
+                for bucket_id, shards, _ in group:
+                    views = []
+                    for idx, length in shards:
+                        view = arena.narrow(0, offset, length)
+                        views.append(view)
+                        offset += length
+                        if owner == self.rank:
+                            targets.append(self.states[idx].local_gradient.view(-1))
+                            reduced.append(view)
+                    self.small_writes[bucket_id][owner] = views
+                # Flush as soon as this owner's last contributor arrives, inside its
+                # original ready-bucket launch. Large messages keep their original trigger.
+                last = group[-1][0]
+                self.small_flushes[last].append((owner, arena[start:offset], targets, reduced))
 
     def _retire(self):
         done, refs, size = self.pending.popleft()
@@ -243,7 +316,7 @@ class DenseOwnerGradients:
             # reduce-scatter without packing or replicating temporary storage.
             sizes = [sum(t.numel() for t in by_rank.get(r, ())) for r in range(self.world)]
             width = max(sizes)
-            if self.world > 1 and width * self.world <= 2 * sum(sizes):
+            if self._use_reduce_scatter(width, sum(sizes)):
                 # The vocab matrix often straddles Adam's bucket-aligned owner
                 # boundaries. Padding preserves the exact owner split with one NCCL
                 # call. If already aligned, the contiguous source goes directly to NCCL.
@@ -280,7 +353,15 @@ class DenseOwnerGradients:
                 result = result.narrow(0, local_offset, sizes[self.rank])
             else:
                 result = None
+                writes = self.small_writes[self.next_bucket] if self.small_writes else {}
                 for owner, pieces in sorted(by_rank.items()):
+                    if owner in writes:
+                        # Copy only these slices. A small tail of a large gradient must
+                        # not keep the large working tensor alive until this group flushes.
+                        torch._foreach_copy_(writes[owner], pieces)
+                        if owner == self.rank:
+                            local = []
+                        continue
                     packed = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
                     if self.world > 1:
                         dist.reduce(
@@ -295,6 +376,17 @@ class DenseOwnerGradients:
             if local:
                 for target, reduced in zip(local, result.split([t.numel() for t in local])):
                     target.add_(reduced)
+            if self.small_flushes:
+                for owner, packed, targets, reduced in self.small_flushes[self.next_bucket]:
+                    dist.reduce(
+                        packed,
+                        dst=self.global_ranks[owner],
+                        op=self.op,
+                        group=self.group,
+                        async_op=True,
+                    ).wait()
+                    if targets:
+                        torch._foreach_add_(targets, reduced)
             done = self.stream.record_event()
         self.pending.append((done, refs, sum(t.numel() * 4 for t in refs)))
         self.max_pending = max(self.max_pending, len(self.pending))
