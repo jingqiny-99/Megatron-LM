@@ -24,6 +24,9 @@ class DistributedDataParallelConfig:
     This flag validates those MFSDP settings; it does not override them.
     """
 
+    shard_dense_gradients_to_optimizer_owners: bool = False
+    """Accumulate dense FP32 gradients on their compact Muon or distributed Adam owners."""
+
     overlap_grad_reduce: bool = False
     """If true, overlap grad all-reduce / reduce-scatter with backward compute."""
 
