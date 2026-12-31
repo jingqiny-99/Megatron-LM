@@ -276,15 +276,15 @@ def _get_mtp_loss_scale(config, device: torch.device) -> torch.Tensor:
     return _compute_loss_scale(config, device)
 
 
-def _set_mtp_loss_scale(config, device: torch.device, num_microbatches: int) -> None:
+def _set_mtp_loss_scale(config, device: torch.device, num_microbatches: int) -> torch.Tensor:
     """Publish the MTP loss scale so MTP backward (deferred or early) matches the main loss."""
     from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler
 
     loss_scale = _get_mtp_loss_scale(config, device)
-    if config.calculate_per_token_loss:
-        MTPLossAutoScaler.set_loss_scale(loss_scale)
-    else:
-        MTPLossAutoScaler.set_loss_scale(loss_scale / num_microbatches)
+    if not config.calculate_per_token_loss:
+        loss_scale = loss_scale / num_microbatches
+    MTPLossAutoScaler.set_loss_scale(loss_scale)
+    return loss_scale
 
 
 def _get_experimental_attention_variant_loss_scale_func(config):
@@ -508,6 +508,7 @@ def forward_step(
     set_input_tensor = get_attr_wrapped_model(model, "set_input_tensor")
     set_input_tensor(input_tensor)
 
+    tv_scale_scope = contextlib.nullcontext()
     # With mtp_loss_early_backward the MTP heads run their backward inside the forward pass,
     # so the MTP loss scale must already be current before the model is called. The scale is
     # refreshed again after the forward (below) for the deferred path.
@@ -516,15 +517,19 @@ def forward_step(
         and getattr(config, 'mtp_loss_early_backward', False)
         and torch.cuda.is_available()
     ):
-        _set_mtp_loss_scale(
+        mtp_scale = _set_mtp_loss_scale(
             config, torch.device('cuda', torch.cuda.current_device()), num_microbatches
         )
+        if getattr(config, "mtp_tv_full_graph_early_backward", False):
+            from megatron.core.transformer.multi_token_prediction import graph_tv_scale_scope
+
+            tv_scale_scope = graph_tv_scale_scope(mtp_scale)
 
     if config.enable_autocast:
         context_manager = torch.autocast("cuda", dtype=config.autocast_dtype)
     else:
         context_manager = contextlib.nullcontext()
-    with context_manager:
+    with context_manager, tv_scale_scope:
         if checkpoint_activations_microbatch is None:
             output_tensor, loss_func = forward_step_func(data_iterator, model)
         else:
