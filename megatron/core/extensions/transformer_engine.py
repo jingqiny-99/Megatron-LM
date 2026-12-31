@@ -4414,6 +4414,10 @@ try:
     except ImportError:
         _get_workspace = None
 
+    # TE 3 removed the split-accumulator keyword. Older implementations
+    # still expose the switch. Preserve their previous arithmetic explicitly.
+    _gemm_split_option = "use_split_accumulator" in inspect.signature(general_gemm).parameters
+
     def te_general_gemm(
         A: torch.Tensor,
         B: torch.Tensor,
@@ -4438,19 +4442,20 @@ try:
         kwargs = dict(
             out_dtype=out_dtype,
             quantization_params=None,
-            gelu=None,
+            gelu=False,
             gelu_in=None,
             accumulate=accumulate,
             layout=layout,
             out=out,
             bias=bias,
-            use_split_accumulator=False,
             grad=grad,
             ub=None,
             ub_type=None,
             extra_output=None,
             bulk_overlap=False,
         )
+        if _gemm_split_option:
+            kwargs["use_split_accumulator"] = False
         if _get_workspace is not None:
             kwargs["workspace"] = _get_workspace()
         return general_gemm(A, B, **kwargs)

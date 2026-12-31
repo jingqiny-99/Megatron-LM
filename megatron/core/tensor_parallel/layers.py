@@ -55,7 +55,11 @@ except ImportError:
 
 try:
     import transformer_engine  # pylint: disable=unused-import
-    from transformer_engine.pytorch.module.base import get_dummy_wgrad
+
+    # TE 3 dropped this optional placeholder, while earlier releases reuse it.
+    from transformer_engine.pytorch.module import base as te_base
+
+    get_dummy_wgrad = getattr(te_base, "get_dummy_wgrad", None)
 
     HAVE_TE = True
 except ImportError:
@@ -904,7 +908,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                 # dummy grad_weight tensor to prevent backward hooks from being run
                 # in a background thread.
                 if getattr(weight, "zero_out_wgrad", False):
-                    if HAVE_TE:
+                    if HAVE_TE and get_dummy_wgrad is not None:
                         # get_dummy_wgrad function in TE enables reuse of single dummy wgrad buffer
                         # across different layers/microbatches. The function accepts shape as list.
                         grad_weight = get_dummy_wgrad(
@@ -918,7 +922,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                             requires_grad=False,
                         )
                 else:
-                    if HAVE_TE:
+                    if HAVE_TE and get_dummy_wgrad is not None:
                         grad_weight = get_dummy_wgrad(list(weight.main_grad.shape), input.dtype)
                     else:
                         grad_weight = torch.empty(

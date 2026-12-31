@@ -72,7 +72,6 @@ try:
             f">= {_GTP_TE_MIN_VERSION} (found {_te_version})."
         )
 
-    import transformer_engine_torch as tex
     from transformer_engine.pytorch.constants import (
         MXFP8_BLOCK_SCALING_SIZE,
         NVFP4_BLOCK_SCALING_SIZE,
@@ -83,7 +82,9 @@ try:
         in_fp8_activation_recompute_phase,
         reduce_scatter_along_first_dim,
     )
-    from transformer_engine.pytorch.module.base import get_dummy_wgrad
+
+    # TE 3 dropped this optional placeholder, while earlier releases reuse it.
+    from transformer_engine.pytorch.module import base as te_base
     from transformer_engine.pytorch.quantized_tensor import QuantizedTensor
     from transformer_engine.pytorch.tensor import MXFP8TensorStorage, NVFP4TensorStorage
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
@@ -93,6 +94,10 @@ try:
         round_up_to_nearest_multiple,
     )
 
+    from megatron.core.extensions.te_compat import get_te_dtype
+
+    TEDType = get_te_dtype()
+    get_dummy_wgrad = getattr(te_base, "get_dummy_wgrad", None)
     HAVE_TE = True
 except (ImportError, ModuleNotFoundError):
     # TE unavailable/too old -> stub the TE-backed names so this module still imports,
@@ -101,7 +106,7 @@ except (ImportError, ModuleNotFoundError):
     # module-level TE reference (a dataclass field annotation) from being evaluated.
     from unittest.mock import MagicMock
 
-    te = tex = MagicMock()
+    te = TEDType = MagicMock()
     MXFP8_BLOCK_SCALING_SIZE = NVFP4_BLOCK_SCALING_SIZE = None
     _NVFP4AllGatherAsyncHandle = MagicMock()
     gather_along_first_dim = reduce_scatter_along_first_dim = MagicMock()
@@ -2288,14 +2293,16 @@ class GTPShardedParam(torch.nn.Parameter):
     def _handle_megatron_grad_accum(param):
         """Handle megatron DDP and gradient-accumulation fusion.
 
-        Returns a cached dummy wgrad; sync callers use it as the graph-safe grad, async drains
-        discard it. The real gradient is already in main_grad; DDP only needs
-        the readiness notification.
+        Return a legacy dummy only if the TE version still provides one.
+        DDP observes the actual main_grad through the readiness hook.
         """
         if hasattr(param, "grad_added_to_main_grad"):
             param.grad_added_to_main_grad = True
-        # Preserve the zero_out_wgrad convention for the placeholder returned to autograd.
-        if getattr(param, "zero_out_wgrad", False):
+        # GTP signals readiness explicitly after accumulating the sharded
+        # gradient. TE 3 has no dummy buffer and returns no autograd payload.
+        if get_dummy_wgrad is None:
+            dummy_grad = None
+        elif getattr(param, "zero_out_wgrad", False):
             dummy_grad = get_dummy_wgrad(list(param.main_grad.shape), param.dtype, zero=True)
         else:
             dummy_grad = get_dummy_wgrad(list(param.main_grad.shape), param.dtype)
@@ -2854,7 +2861,7 @@ class _TicketSlot:
 
     key: tuple  # cache key (shape, dtype, ...)
     param: "GTPShardedParam"  # for lazy allocation metadata
-    dtype: object  # torch.dtype or tex.DType
+    dtype: object  # torch.dtype or TEDType
     reduce_scatter: bool
     fwd: bool
     chain_id: str = GTPChain.GRAPHED.value  # chain this slot belongs to
@@ -2871,15 +2878,15 @@ class GTPWeightCache:
     """
 
     # Bytes per element for known dtypes (for logging). Add entries when GTP caches buffers of
-    # new quantized dtypes — only DType values the TE pybind bindings expose (verify via
-    # hasattr(tex.DType, ...) before adding speculative entries).
+    # new quantized dtypes — only DType values the installed TE package exposes (verify via
+    # hasattr(TEDType, ...) before adding speculative entries).
     _BYTES_PER_ELEMENT = {
         torch.bfloat16: 2,
         torch.float16: 2,
         torch.float32: 4,
-        tex.DType.kFloat4E2M1: 0.5,
-        tex.DType.kFloat8E4M3: 1,
-        tex.DType.kFloat8E5M2: 1,
+        TEDType.kFloat4E2M1: 0.5,
+        TEDType.kFloat8E4M3: 1,
+        TEDType.kFloat8E5M2: 1,
     }
 
     def __init__(self):
