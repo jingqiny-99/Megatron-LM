@@ -4137,12 +4137,17 @@ def te_checkpoint(
 
     def forward_func_without_recomputed_observations(*forward_args, **forward_kwargs):
         nonlocal initial_forward
-        if initial_forward:
-            initial_forward = False
-            return forward_func(*forward_args, **forward_kwargs)
+        from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+            suppress_fine_grained_offload,
+        )
 
-        with suspend_tensor_observations():
-            return forward_func(*forward_args, **forward_kwargs)
+        with suppress_fine_grained_offload():
+            if initial_forward:
+                initial_forward = False
+                return forward_func(*forward_args, **forward_kwargs)
+
+            with suspend_tensor_observations():
+                return forward_func(*forward_args, **forward_kwargs)
 
     if is_te_min_version("1.5.0"):
         return checkpoint(

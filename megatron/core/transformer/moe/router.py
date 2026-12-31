@@ -17,6 +17,7 @@ from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
+from megatron.core.transformer.forward_replay import in_forward_replay, routing_tape_active
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP_DENSE_ROUTING
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
@@ -1185,9 +1186,12 @@ class TopKRouter(Router):
             qb_valid_mask = (
                 ~padding_mask if accumulate_qb_histogram and padding_mask is not None else None
             )
-            # TE capability controls the implementation, not the requested output format.
-            fused = self.config.moe_router_fusion and (
-                not dense_output or fused_topk_with_score_function_supports_topk_indices
+            # The fused router cannot accept taped indices. Use the same autograd
+            # operations on both passes of each non-reentrant checkpoint.
+            fused = (
+                self.config.moe_router_fusion
+                and not routing_tape_active()
+                and (not dense_output or fused_topk_with_score_function_supports_topk_indices)
             )
             topk_indices = (
                 torch.empty(
@@ -1310,8 +1314,8 @@ class TopKRouter(Router):
                     with_padding_mask=padding_mask is not None,
                 )
 
-        # Optionally apply expert bias
-        self._apply_expert_bias(routing_map, padding_mask=padding_mask)
+        if not in_forward_replay():
+            self._apply_expert_bias(routing_map, padding_mask=padding_mask)
 
         return probs, routing_map
 

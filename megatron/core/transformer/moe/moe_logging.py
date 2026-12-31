@@ -28,6 +28,7 @@ import torch
 
 from megatron.core import parallel_state
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.forward_replay import in_forward_replay
 
 
 @dataclass
@@ -484,7 +485,7 @@ class MoEMetricsTracker:
             avg_group: Process group for average-reduction.
             needs_dp_avg: Whether to average across DP ranks after other reductions.
         """
-        if layer_number is None:
+        if layer_number is None or in_forward_replay():
             return
 
         if name not in self._metrics:
