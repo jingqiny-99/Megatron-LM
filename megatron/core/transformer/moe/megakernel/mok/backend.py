@@ -16,6 +16,9 @@ from torch import nn
 from torch.distributed import ProcessGroup
 
 from megatron.core.activations import situlu
+from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface as off_interface,
+)
 from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 from megatron.core.transformer.moe.megakernel.factory import split_megakernel_backend_config
 from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
@@ -81,6 +84,12 @@ class MoKMegakernel(MegakernelBackend):
                 f"size, got routed={self.intermediate_size}, "
                 f"shared={shared_intermediate_size}"
             )
+        self.offload_moe_act = getattr(
+            config, "fine_grained_activation_offloading", False
+        ) and "moe_act" in (config.offload_modules or ())
+        self.checkpoint_forward_context = (
+            getattr(config, "moe_mok_checkpoint_forward_context", False) or self.offload_moe_act
+        )
         self.topk = config.moe_router_topk
         self.swiglu_limit = config.activation_func_clamp_value
         self.situ_beta = (
@@ -223,6 +232,8 @@ class MoKMegakernel(MegakernelBackend):
         i, h = self.intermediate_size, self.hidden_size
         if not isinstance(fc1_ref, nn.Parameter) or not isinstance(fc2_ref, nn.Parameter):
             raise RuntimeError("MOK shared FC1 and FC2 must be MCore-owned Parameters")
+        if any(getattr(p, "is_gtp_weight_remat", False) for p in (fc1_ref, fc2_ref)):
+            raise RuntimeError("Fused MOK shared FC1/FC2 require replicated BF16 weights")
         if tuple(fc1_ref.shape) != (2 * i, h) or tuple(fc2_ref.shape) != (h, i):
             raise RuntimeError(
                 "MOK requires native combined shared FC1/FC2 shapes "
@@ -400,14 +411,17 @@ class MoKMegakernel(MegakernelBackend):
         # representation. Missing routes are encoded as expert -1 with zero weight.
         router_weights, top_experts = routing_map_to_mok_inputs(probs, routing_map, self.topk)
 
-        output = _MoKAutograd.apply(
-            self,
-            x,
-            router_weights,
-            top_experts,
-            self.shared_output_gate_weight,
-            *self.autograd_routed_parameters,
-            self.shared_fc1_weight,
-            self.shared_fc2_weight,
-        )
+        activation = off_interface(self.offload_moe_act and self.training, x, "moe_act")
+        with activation as x:
+            output = _MoKAutograd.apply(
+                self,
+                x,
+                router_weights,
+                top_experts,
+                self.shared_output_gate_weight,
+                *self.autograd_routed_parameters,
+                self.shared_fc1_weight,
+                self.shared_fc2_weight,
+            )
+        output = activation.group_offload(output, forced_released_tensors=[])
         return output.view(original_shape)
