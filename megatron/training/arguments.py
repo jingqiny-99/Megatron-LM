@@ -2996,7 +2996,6 @@ def _add_network_size_args(parser):
         "variable_seq_lengths",
         "batch_p2p_comm",
         "batch_p2p_sync",
-        "deallocate_pipeline_outputs",
         "cpu_offloading",
         "cpu_offloading_activations",
         "cpu_offloading_weights",
@@ -3043,6 +3042,7 @@ def _add_network_size_args(parser):
         # incompatible defaults in dataclass
         "gradient_accumulation_fusion",
         "overlap_p2p_comm",
+        "deallocate_pipeline_outputs",
         "attention_softmax_in_fp32",
         "masked_softmax_fusion",
         "persist_layer_norm",
@@ -4205,6 +4205,12 @@ def _add_distributed_args(parser):
         action='store_false',
         help='overlap pipeline parallel communication with forward and backward chunks in 1F1B',
         dest='overlap_p2p_comm',
+    )
+    group.add_argument(
+        '--no-deallocate-pipeline-outputs',
+        action='store_true',
+        help='Keep pipeline outputs until backward. This increases activation memory and '
+        'allows asynchronous forward sends to finish without an immediate wait to free storage.',
     )
     group.add_argument(
         '--overlap-grad-reduce',

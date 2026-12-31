@@ -2117,6 +2117,12 @@ def forward_backward_pipelining_with_interleaving(
             if recv_next:
                 output_tensor_grads[next_backward_model_chunk_id].append(output_tensor_grad)
 
+    # With retained outputs the next forward retires the preceding send.
+    # The final send has no successor. Join it before cooldown can release
+    # the corresponding output during backward.
+    if send_next_wait_handle is not None:
+        send_next_wait_handle.wait()
+        send_next_wait_handle = None
     deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
     nvtx_range_pop(suffix="steady")
 

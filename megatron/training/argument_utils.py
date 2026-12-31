@@ -501,7 +501,10 @@ def core_transformer_config_from_args(args, config_class=None):
     # carries): core modules that size buffers per sample (NCCL EP) read it from the config.
     kw_args['max_seq_length_per_sample'] = args.seq_length
     kw_args['persist_layer_norm'] = not args.no_persist_layer_norm
-    kw_args['deallocate_pipeline_outputs'] = not _mfsdp_v2_disables_pipeline_output_dealloc(args)
+    kw_args['deallocate_pipeline_outputs'] = not (
+        _mfsdp_v2_disables_pipeline_output_dealloc(args)
+        or getattr(args, 'no_deallocate_pipeline_outputs', False)
+    )
     kw_args['pipeline_dtype'] = args.params_dtype
     kw_args['batch_p2p_comm'] = not args.overlap_p2p_comm
     kw_args['num_moe_experts'] = args.num_experts
