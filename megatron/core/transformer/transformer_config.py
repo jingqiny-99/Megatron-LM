@@ -129,6 +129,40 @@ class TransformerConfig(ModelParallelConfig):
     # model architecture
     ####################
 
+    # Fixed-depth packed GLM. Sublayer counts refer to physical DSA/FFN pairs.
+    loop_architecture: Literal["none", "huginn"] = "none"
+    loop_schedule: Literal["standard", "ring"] = "standard"
+    loop_carrier: Literal["gated_residual"] = "gated_residual"
+    loop_exit_criterion: Literal["fixed"] = "fixed"
+    loop_iterations: int = 2
+    glm54_release_gate: bool = False
+    loop_prelude_sublayers: Optional[int] = None
+    loop_coda_sublayers: Optional[int] = None
+    loop_reuse_sparse_kv: bool = False
+    loop_shard_packed_sparse_kv: bool = False
+    loop_compact_packed_window: bool = False
+    loop_sparse_kv_window_size: int = 128
+    loop_sparse_mask_optimization: bool = False
+    loop_direct_query_rope: bool = False
+    gtp_visit_prefetch: bool = False
+    loop_ring_separate_edges: bool = False
+    loop_ring_split_heads: bool = False
+    loop_ring_mtp_split_depth: int = 0
+    loop_recompute: bool = False
+    loop_recompute_edges: bool = False
+    loop_recompute_block_stride: Optional[int] = None
+    loop_recompute_ring_gates: bool = False
+    loop_ring_recompute_plan: Optional[str] = None
+    loop_dp_live_tail_blocks: Optional[List[int]] = None
+    loop_ring_recompute_group_sizes: Optional[List[int]] = None
+    loop_ring_live_tail_blocks: Optional[str] = None
+    loop_ring_live_coda_prefix: bool = False
+    loop_ring_live_recompute_modules: Optional[List[str]] = None
+    loop_kv_rebuild_mode: Literal["none", "prefetch"] = "none"
+    loop_ring_trim_cache_before_first_grad_sync: bool = False
+    dsa_checkpoint_indexer_policy: Literal["default", "target"] = "default"
+    mtp_tv_head_chunk_size: int = 0
+
     num_layers: int = field(default=0, metadata={"argparse_meta": {"default": None}})
     """Number of transformer layers in a transformer block."""
 
@@ -213,7 +247,12 @@ class TransformerConfig(ModelParallelConfig):
     fwd(head_k) -> bwd(head_k) for every head: the head's logits/softmax are freed before the
     next head starts, the output-layer weight gradient is accumulated immediately, and only the
     [seq, batch, hidden] gradient of the head input is kept and injected into the main backward.
-    No recomputation is involved; total FLOPs are unchanged."""
+    No recomputation is involved. With e2e_tv, handle all depths together for
+    each sequence chunk, then inject only the detached draft input gradients."""
+
+    mtp_tv_full_graph_early_backward: bool = False
+    """Capture joint E2E-TV draft gradients with their consumers in a full-iteration graph.
+    Requires mtp_loss_early_backward, a fixed packed schedule and detached TP1 draft heads."""
 
     mtp_hybrid_override_pattern: Optional[str] = None
     """DEPRECATED: Use unified hybrid_layer_pattern instead.
@@ -606,7 +645,13 @@ class TransformerConfig(ModelParallelConfig):
     ``dsa_indexer_scorer_backend='cudnn'`` (over pools instead of tokens)."""
 
     dsa_cudnn_topk_scratch_gib: float = 2.0
-    """Per-launch scratch budget, in GiB, of the cuDNN radix top-k of the DSA indexer.
+    """Per-launch workspace budget in GiB for DSA indexer selection.
+
+    The packed DeepGEMM scorer also limits its BF16 score slab to this budget, accounting for
+    its physical key tiles, 1024-byte row stride and padded query rows. It uses at least
+    one aligned 128-query group when multiple slabs
+    are required. Each query still scores its full visible key range. DeepSelect reads the slab
+    in place. If cuDNN handles selection, its scratch can coexist with the slab.
 
     Each cuDNN top-k launch allocates a transient int32 scratch of ``rows x 2 x cols`` (twice
     the FP32 scores of its rows), and the indexer runs the top-k in row chunks sized to this
@@ -1449,6 +1494,10 @@ class TransformerConfig(ModelParallelConfig):
     Supported values: None and "mok". When set, the megakernel owns dispatch/combine;
     moe_token_dispatcher_type and moe_flex_dispatcher_backend do not select its transport.
     """
+
+    moe_mok_checkpoint_forward_context: bool = False
+    """Register MoK's per-call schedule and activation tensors with autograd so that an
+    enclosing activation checkpoint can release them and restore them from its replay."""
 
     moe_megakernel_backend_config: Optional[dict] = None
     """MCore-managed common options and backend-specific options for moe_megakernel_backend.
@@ -2480,7 +2529,7 @@ class TransformerConfig(ModelParallelConfig):
     offload_modules: Optional[list[str]] = field(default_factory=list)
     """The submodules to offload its input.
     choices: "attn_norm", "qkv_linear", "core_attn", "attn_proj",
-             "mlp_norm", "expert_fc1", "moe_act", "fused_group_mlp", "gdp_qkv",
+             "mlp_norm", "expert_fc1", "moe_act", "fused_group_mlp", "fused_moe_op", "gdp_qkv",
              "shortcut_post_norm".
     "attn_norm": offload the input of the normalization in the attention part.
     "qkv_linear": offload the input of the qkv linear part.
@@ -4696,9 +4745,16 @@ class TransformerConfig(ModelParallelConfig):
             self.moe_router_load_balancing_type = "quantile_balancing"
             self.moe_aux_loss_coeff = self.moe_aux_loss_coeff[0]
 
-        if self.moe_megakernel_backend not in (None, "mok"):
+        from megatron.core.transformer.loop.guards import validate_glm
+        from megatron.core.transformer.moe.epco_contract import validate_epco
+
+        validate_glm(self)
+        validate_epco(self)
+        if self.moe_mok_checkpoint_forward_context and self.moe_megakernel_backend != "mok":
+            raise ValueError("MoK context checkpoints require the MoK backend")
+        if self.moe_megakernel_backend not in (None, "mok", "te"):
             raise ValueError(
-                "moe_megakernel_backend must be None or 'mok', got "
+                "moe_megakernel_backend must be None, 'te' or 'mok', got "
                 f"{self.moe_megakernel_backend!r}"
             )
         if self.moe_megakernel_backend is None and self.moe_megakernel_backend_config:
@@ -4758,9 +4814,11 @@ class TransformerConfig(ModelParallelConfig):
                     "MOK does not support overlap_dispatch_backward_with_experts_wgrad; "
                     "the megakernel never runs the native dispatch path"
                 )
-            if self.gtp_weight_remat_size != 1 or self.expert_gtp_weight_remat_size != 1:
+            if self.expert_gtp_weight_remat_size != 1 or (
+                self.gtp_weight_remat_size != 1 and not self.glm54_release_gate
+            ):
                 raise ValueError(
-                    "MOK does not support GTP weight rematerialization; the megakernel "
+                    "Only dense GLM GTP is supported with MoK; the megakernel "
                     "bypasses native expert weight-gather hooks"
                 )
             if self.expert_tensor_parallel_size != 1:
@@ -5363,6 +5421,7 @@ class TransformerConfig(ModelParallelConfig):
                 "attn_proj",
                 "expert_fc1",
                 "fused_group_mlp",
+                "fused_moe_op",
                 "moe_act",
                 "attn_norm",
                 "mlp_norm",
@@ -5449,9 +5508,12 @@ class TransformerConfig(ModelParallelConfig):
                 "moe_paged_stash requires moe_expert_rank_capacity_factor to be set; "
                 "there is no need to use paged stashing without it."
             )
-            moe_offload_conflict = {"expert_fc1", "moe_act", "fused_group_mlp"} & set(
-                self.offload_modules
-            )
+            moe_offload_conflict = {
+                "expert_fc1",
+                "moe_act",
+                "fused_group_mlp",
+                "fused_moe_op",
+            } & set(self.offload_modules)
             if moe_offload_conflict:
                 raise ValueError(
                     "When moe_paged_stash is enabled, offload_modules must not include "
@@ -6335,7 +6397,7 @@ class TransformerConfig(ModelParallelConfig):
                 stacklevel=2,
             )
 
-        delayed_expert_modules = {"expert_fc1", "moe_act", "fused_group_mlp"} & set(
+        delayed_expert_modules = {"expert_fc1", "moe_act", "fused_group_mlp", "fused_moe_op"} & set(
             self.offload_modules or []
         )
         delayed_partial_expert_offload = (
@@ -6815,7 +6877,12 @@ class TransformerConfig(ModelParallelConfig):
             if self.fine_grained_activation_offloading:
                 offload_modules = set(self.offload_modules or [])
                 if self.cuda_graph_impl == "local":
-                    local_supported_offload_modules = {"expert_fc1", "moe_act", "fused_group_mlp"}
+                    local_supported_offload_modules = {
+                        "expert_fc1",
+                        "moe_act",
+                        "fused_group_mlp",
+                        "fused_moe_op",
+                    }
                     unsupported_offload_modules = offload_modules - local_supported_offload_modules
                     assert not unsupported_offload_modules, (
                         "fine-grained activation offloading with cuda_graph_impl='local' "
@@ -6830,7 +6897,8 @@ class TransformerConfig(ModelParallelConfig):
                 local_partial_moe_offload = (
                     self.cuda_graph_impl == "local"
                     and bool(offload_modules)
-                    and offload_modules <= {"expert_fc1", "moe_act", "fused_group_mlp"}
+                    and offload_modules
+                    <= {"expert_fc1", "moe_act", "fused_group_mlp", "fused_moe_op"}
                     and CudaGraphModule.moe not in self.cuda_graph_modules
                 )
                 assert (
