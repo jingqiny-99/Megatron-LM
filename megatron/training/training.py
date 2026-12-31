@@ -5507,6 +5507,14 @@ def _get_indexer_logging_layer_counts(model_config) -> tuple[int, int | None]:
     return tracker_layers, 0 if transformer_cfg.csa_dense_mode else indexer_layers
 
 
+def metric_data_parallel_group(pg_collection):
+    """Include GTP ranks that own distinct samples in the metric reduction."""
+    full = getattr(pg_collection, "dp_gtp_remat", None)
+    if full is not None and get_pg_size(full) != get_pg_size(pg_collection.dp):
+        return full
+    return pg_collection.dp
+
+
 def training_log(
     loss_dict,
     total_loss_dict,
@@ -5831,10 +5839,20 @@ def training_log(
         dynamic_cp_parent_group = None
         if dsa_metric_pg_collection is not None:
             pp_group = dsa_metric_pg_collection.pp
-            dp_group = dsa_metric_pg_collection.dp
+            dp_group = (
+                (
+                    getattr(dsa_metric_pg_collection, "dp_gtp_remat", None)
+                    or dsa_metric_pg_collection.dp
+                )
+                if dsa_transformer_cfg.dynamic_context_parallel
+                else metric_data_parallel_group(dsa_metric_pg_collection)
+            )
         if dsa_transformer_cfg.dynamic_context_parallel:
             if dsa_metric_pg_collection is not None:
-                dynamic_cp_parent_group = dsa_metric_pg_collection.dp_cp
+                dynamic_cp_parent_group = (
+                    getattr(dsa_metric_pg_collection, "dp_cp_gtp_remat", None)
+                    or dsa_metric_pg_collection.dp_cp
+                )
             else:
                 # Legacy training entry points without a process-group collection.
                 dynamic_cp_parent_group = mpu.get_data_parallel_group(with_context_parallel=True)
