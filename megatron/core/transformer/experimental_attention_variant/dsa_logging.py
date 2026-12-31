@@ -11,6 +11,7 @@ from megatron.core.process_groups_config import (
     MultiModuleProcessGroupCollection,
     ProcessGroupCollection,
 )
+from megatron.core.transformer.forward_replay import in_forward_replay
 from megatron.core.utils import get_pg_size
 
 
@@ -24,6 +25,16 @@ def _get_process_group_ranks(group) -> Optional[Tuple[int, ...]]:
         return tuple(torch.distributed.get_process_group_ranks(group))
     except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
         return None
+
+
+def _group_spans(group, subgroup) -> bool:
+    """Return whether every rank of ``subgroup`` is in ``group`` (``group`` None: the world).
+    False when the ranks cannot be read (distributed not initialized)."""
+    group_ranks = _get_process_group_ranks(group)
+    subgroup_ranks = _get_process_group_ranks(subgroup)
+    if group_ranks is None or subgroup_ranks is None:
+        return False
+    return set(subgroup_ranks) <= set(group_ranks)
 
 
 def _tracker_pp_group_matches(tracker, prefix: str, pp_group) -> bool:
@@ -154,6 +165,9 @@ class DSAIndexerLossLoggingHelper:
         # Skip indexer loss logging if layer_number is None.
         if layer_number is None:
             return
+        # An activation-recompute replay repeats a forward that already recorded.
+        if in_forward_replay():
+            return
 
         tracker = DSAIndexerLossLoggingHelper.tracker
         # Tracker must be at least max(num_layers, layer_number) so hybrid MTP layers
@@ -208,7 +222,7 @@ class DSAIndexerLossLoggingHelper:
             reduce_group: The indexer loss's group for reducing the loss.
             avg_group: The indexer loss's group for averaging the loss.
         """
-        if layer_number is None:
+        if layer_number is None or in_forward_replay():
             return
 
         tracker = DSAIndexerLossLoggingHelper.tracker
@@ -532,6 +546,8 @@ class DSAIndexerLossLoggingHelper:
             metric_keys.append(("raw_values", "cp_weighted_raw_values"))
         contributing_ranks = get_pg_size(dp_cp_group)
         gtp_remat_group = getattr(pg_collection, "gtp_remat", None)
+        if gtp_remat_group is not None and _group_spans(dp_cp_group, gtp_remat_group):
+            gtp_remat_group = None
         if gtp_remat_group is not None:
             contributing_ranks *= get_pg_size(gtp_remat_group)
         for target_key, weighted_key in metric_keys:
@@ -855,6 +871,8 @@ def initialize_dsa_metric_tracker(
         tracker["raw_values"] = torch.zeros(size, device=torch.cuda.current_device())
         for key in _TAIL_MASS_KEYS:
             tracker[key] = torch.zeros(size, device=torch.cuda.current_device())
+        for key in ("values", "raw_values", *_TAIL_MASS_KEYS):
+            tracker["cp_weighted_" + key] = torch.zeros_like(tracker["values"])
 
     tracker["agreed_size"] = size
     _record_tracker_pp_group(tracker, "agreed_size", pp_group)

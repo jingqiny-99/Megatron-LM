@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from importlib import import_module
 from types import ModuleType
 from typing import TYPE_CHECKING, Optional, Tuple, Union
@@ -18,6 +19,9 @@ from megatron.core.utils import _UNFUSED_DSA_KERNEL_BACKENDS, filter_kwargs_for_
 if TYPE_CHECKING:
     from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.transformer.experimental_attention_variant.dsa_kv_prefetch import (
+        PackedKVRebuild,
+    )
     from megatron.core.transformer.transformer_config import TransformerConfig
 
 _BACKEND_MODULE_NAME_BY_BACKEND = {
@@ -446,6 +450,13 @@ def run_fused_qk_topk_with_scores(
     return result
 
 
+@dataclass
+class CheckpointIndexerLoss:
+    """Delay one selector's gradients and keep the normalized teacher for replay."""
+
+    target: Optional[Tensor] = None
+
+
 def run_sparse_indexer_loss_from_topk(
     config: TransformerConfig,
     q: Tensor,
@@ -462,6 +473,7 @@ def run_sparse_indexer_loss_from_topk(
     query_valid_rows: Optional[Tensor] = None,
     calculate_per_token_loss: bool = False,
     lse: Optional[Tensor] = None,
+    checkpoint_loss: Optional[CheckpointIndexerLoss] = None,
 ) -> Optional[Tensor]:
     """Optional sparse indexer-loss hook for an already selected top-k set.
 
@@ -489,6 +501,7 @@ def run_sparse_indexer_loss_from_topk(
         pg_collection=pg_collection,
         query_valid_rows=query_valid_rows,
         calculate_per_token_loss=calculate_per_token_loss,
+        **({"checkpoint_loss": checkpoint_loss} if checkpoint_loss is not None else {}),
         **filter_kwargs_for_callable(
             fn,
             {
@@ -610,10 +623,13 @@ def run_fused_absorbed_sparse_attention(
     topk_length: Optional[Tensor] = None,
     all_topk_rows_nonempty: bool = False,
     return_lse: bool = False,
+    loop_v_weight: Optional[Tensor] = None,
+    kv_rebuild: Optional[PackedKVRebuild] = None,
 ) -> Optional[Union[Tensor, Tuple[Tensor, Tensor]]]:
     """Optional fused sparse-attention hook for backend-specific implementations.
 
-    Returns the backend's latent output, or None when no backend is selected or it declines.
+    Returns the latent output, or projected output with ``loop_v_weight`` supplied. An
+    unavailable backend or a declined call returns None.
     With ``return_lse=True`` a backend result is ``(output, lse)``, where ``lse`` is the
     non-differentiable FP32 ``[sq, b, np]`` natural-log attention LSE described in
     ``dsa_cudnn_kernels.run_fused_absorbed_sparse_attention``. A selected backend whose hook
@@ -627,10 +643,18 @@ def run_fused_absorbed_sparse_attention(
         "all_topk_rows_nonempty": all_topk_rows_nonempty,
         "deterministic": _deterministic_dsa_requested(config),
     }
+    if kv_rebuild is not None:
+        optional_kwargs["kv_rebuild"] = kv_rebuild
+    if loop_v_weight is not None:
+        optional_kwargs["loop_v_weight"] = loop_v_weight
     if return_lse:
         # Offered only when requested, so hooks without the argument keep their old call.
         optional_kwargs["return_lse"] = True
     hook_kwargs = filter_kwargs_for_callable(fn, optional_kwargs)
+    if kv_rebuild is not None and "kv_rebuild" not in hook_kwargs:
+        raise RuntimeError("Fused backend does not support packed KV reconstruction")
+    if loop_v_weight is not None and "loop_v_weight" not in hook_kwargs:
+        raise RuntimeError("Fused backend does not implement the requested Loop V projection.")
     if return_lse and "return_lse" not in hook_kwargs:
         raise RuntimeError(
             f"DSA kernel backend {_get_dsa_kernel_backend(config)!r} cannot return the "
@@ -683,6 +707,7 @@ def run_fused_dsa_attention(
     local_packed_cp_query_start: int = 0,
     local_packed_cp_query_len: Optional[int] = None,
     pg_collection: Optional[ProcessGroupCollection] = None,
+    kv_rebuild: Optional[PackedKVRebuild] = None,
 ) -> Optional[Tuple[Tensor, Tensor]]:
     """Optional full fused DSA hook for backends that fuse indexer and attention together.
 
@@ -740,6 +765,7 @@ def run_fused_dsa_attention(
         local_packed_cp_query_start=local_packed_cp_query_start,
         local_packed_cp_query_len=local_packed_cp_query_len,
         pg_collection=pg_collection,
+        **({"kv_rebuild": kv_rebuild} if kv_rebuild is not None else {}),
     )
     if result is None:
         _log_declined_hook(config, "run_fused_dsa_attention", "backend returned None")

@@ -52,6 +52,7 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.head_batched_matmul import (
     head_batched_matmul,
 )
+from megatron.core.transformer.loop.live_recompute import requested as live_recompute_requested
 from megatron.core.transformer.mla_qk_norm_config import QKNormConfigResolver
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module, get_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
@@ -478,6 +479,16 @@ class AbsorbedMLASelfAttention(Attention):
         kv_up_proj_config = copy.copy(self.config)
         kv_up_proj_config.delay_wgrad_compute = False
 
+        # Both K absorption and V expansion read weight views directly. They never enter
+        # Linear.forward, where GTP gathers its shards and registers the gradient reduction.
+        # Keep these TP-local parameters replicated over dense GTP. finalize_model_grads
+        # reduces their ordinary parameter gradients over the GTP group.
+        kv_up_group_kwargs = {}
+        if self.config.gtp_weight_remat_size > 1:
+            kv_up_groups = copy.copy(pg_collection)
+            kv_up_groups.gtp_remat = None
+            kv_up_group_kwargs["pg_collection"] = kv_up_groups
+
         self._uses_combined_kv_up_projection = submodules.linear_kv_up_proj is not None
         if submodules.linear_kv_up_proj is not None and (
             submodules.linear_k_up_proj is not None or submodules.linear_v_up_proj is not None
@@ -504,6 +515,7 @@ class AbsorbedMLASelfAttention(Attention):
                     tp_comm_buffer_name='kv_up_proj',
                     tp_group=pg_collection.tp,
                     name=(name + ".linear_kv_up_proj") if name is not None else None,
+                    **kv_up_group_kwargs,
                 )
             else:
                 self.linear_k_up_proj = build_module(
@@ -519,6 +531,7 @@ class AbsorbedMLASelfAttention(Attention):
                     tp_comm_buffer_name='k_up_proj',
                     tp_group=pg_collection.tp,
                     name=(name + ".linear_k_up_proj") if name is not None else None,
+                    **kv_up_group_kwargs,
                 )
                 self.linear_v_up_proj = build_module(
                     submodules.linear_v_up_proj,
@@ -533,6 +546,7 @@ class AbsorbedMLASelfAttention(Attention):
                     tp_comm_buffer_name='v_up_proj',
                     tp_group=pg_collection.tp,
                     name=(name + ".linear_v_up_proj") if name is not None else None,
+                    **kv_up_group_kwargs,
                 )
 
         q_up_proj = self.linear_q_proj if self.config.q_lora_rank is None else self.linear_q_up_proj
@@ -866,7 +880,13 @@ class AbsorbedMLASelfAttention(Attention):
 
             return q_absorbed, kv_compressed
 
-        if self.recompute_up_proj:
+        use_up_proj_ckpt = self.recompute_up_proj or live_recompute_requested("mla_up_proj")
+        if use_up_proj_ckpt:
+            from megatron.core.transformer.forward_replay import routing_tape_active
+
+            if routing_tape_active():
+                use_up_proj_ckpt = False
+        if use_up_proj_ckpt:
             # Quantized replay is safe here for the same reason as in MLASelfAttention:
             # CheckpointWithoutOutput records the forward recipe/amax state and replays
             # under the recorded fp8_autocast, and the only quantized op inside
@@ -875,10 +895,12 @@ class AbsorbedMLASelfAttention(Attention):
             # and therefore identical between the forward pass and the replay.
             quantization = self.config.fp8 or self.config.fp4
             self.qkv_up_checkpoint = tensor_parallel.CheckpointWithoutOutput(fp8=quantization)
-            if getattr(self.core_attention, "mtp_latent_kv_share", False):
-                # With latent-KV sharing, the source K must outlive this attention call.
-                # Including it in CheckpointWithoutOutput would clear its storage after
-                # forward, so every depth checkpoints Q only and constructs/reuses K outside.
+            if getattr(self.core_attention, "mtp_latent_kv_share", False) or getattr(
+                self.config, "loop_reuse_sparse_kv", False
+            ):
+                # With latent-KV sharing or cross-loop sparse-KV reuse, the source K must
+                # outlive this attention call. Including it in CheckpointWithoutOutput would
+                # clear its storage after forward, so checkpoint Q only and construct K outside.
                 q_absorbed = self.qkv_up_checkpoint.checkpoint(
                     q_up_proj_and_rope_apply, q_compressed, rotary_pos_emb
                 )
@@ -1248,8 +1270,7 @@ class AbsorbedMLASelfAttention(Attention):
             self.config.v_head_dim * self.num_attention_heads_per_partition
         )
 
-        if self.recompute_up_proj:
-            assert self.qkv_up_checkpoint is not None
+        if self.qkv_up_checkpoint is not None:
             self.qkv_up_checkpoint.discard_output_and_register_recompute(core_attn_out)
             self.qkv_up_checkpoint = None
 
