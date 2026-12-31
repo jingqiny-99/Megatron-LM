@@ -31,7 +31,11 @@ from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
-from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
+from megatron.core.transformer.linear_cross_entropy import (
+    LinearCrossEntropyModule,
+    materialize_gtp_output_weight,
+)
+from megatron.core.transformer.loop.guards import uses_split_mtp_heads
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.mtp_sequence_roll import (
@@ -407,6 +411,12 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             )
         else:
             parsed_pattern = parse_hybrid_pattern(self.hybrid_layer_pattern)
+            if self.config.glm54_release_gate:
+                from megatron.core.transformer.loop.guards import validate_pattern
+
+                validate_pattern(
+                    self.config, parsed_pattern.main_pattern, parsed_pattern.mtp_pattern
+                )
             self.mtp_pattern = parsed_pattern.mtp_pattern
             self.mtp_num_depths = parsed_pattern.mtp_num_depths
             hash_moe_layer_threshold = _get_hash_moe_layer_threshold(
@@ -485,10 +495,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         self.mtp_process = (
             (self.mtp_pattern is not None or self.mtp_layer_config_list is not None)
             and self.mtp_num_depths > 0
-            # The following forces MTP to be on the final pipeline stage. It might be more optimal
-            # to split the hybrid layer pattern into pipeline stages before parsing the pattern for
-            # the current pipeline stage. This could also enable MTP standalone (MTP in a pipeline
-            # stage separate from loss) to be supported in the hybrid model.
             and mtp_on_this_rank(
                 layout=self.config.pipeline_model_parallel_layout,
                 mtp_num_layers=self.config.mtp_num_layers,
@@ -496,6 +502,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 vp_stage=self.vp_stage,
                 pp_group=self.pg_collection.pp,
                 vp_size=self.config.virtual_pipeline_model_parallel_size,
+                shifted_heads=uses_split_mtp_heads(self.config),
+                include_loss_stage=bool(getattr(self.config, "loop_ring_mtp_split_depth", 0)),
             )
         )
         list_section_needs_standard_rope = not self._decoder_uses_mla or (
@@ -596,12 +604,19 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             layer_config_list=layer_config_list,
             pp_layer_offset=layer_offset,
             vp_stage=self.vp_stage,
-            post_process=self.post_process,
+            post_process=(
+                self.mtp_process and not self.post_process
+                if uses_split_mtp_heads(config)
+                else self.post_process
+            ),
             dtype=config.params_dtype,
             pg_collection=self.pg_collection,
             hash_moe_layer_threshold=hash_moe_layer_threshold or None,
             name="decoder",
         )
+
+        if self.config.glm54_release_gate and not getattr(self.decoder, "is_glm_loop", False):
+            raise ValueError("The two-pass model requires loop_hybrid_glm_dsa_stack_spec")
 
         # MTP block - uses mtp_block_spec from hybrid_stack_spec.submodules
         if self.mtp_process:
@@ -630,11 +645,15 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 hash_moe_layer_threshold=hash_moe_layer_threshold or None,
                 name="mtp",
             )
+            if getattr(self.config, "loop_ring_mtp_split_depth", 0):
+                from megatron.core.transformer.loop.mtp_replica import MTPPipelineReplica
+
+                self.mtp_pipeline_replica = MTPPipelineReplica(self.mtp, self.pg_collection.pp)
             self._setup_mtp_cuda_graphs()
 
         # Output. LinearCrossEntropyModule is a ColumnParallelLinear that can also fuse the LM head
         # with the cross-entropy loss (`--cross-entropy-fusion-impl linear`), as in GPTModel.
-        if post_process or self.mtp_process:
+        if post_process or (self.mtp_process and not uses_split_mtp_heads(config)):
             self.output_layer = LinearCrossEntropyModule(
                 config.hidden_size,
                 self.vocab_size,
@@ -679,11 +698,18 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         self.decoder.set_input_tensor(input_tensor[0])
 
     def preprocess_for_fine_grained_offloading(self):
-        """Preprocess for fine-grained activation offloading."""
+        """Bind offload lifetimes to the four logical visits, independent of module sharing."""
+        vp_size = self.config.virtual_pipeline_model_parallel_size
+        vp_stage = self.vp_stage
+        if uses_split_mtp_heads(self.config):
+            call = self.decoder.call_roles
+            if call is None or (0, 1, 1, 2)[call.lap] != self.vp_stage:
+                raise RuntimeError("Offload must be bound to one logical ring visit")
+            vp_size, vp_stage = 4, call.lap
         off_interface.init_chunk_handler(
             pp_rank=self.pg_collection.pp.rank(),
-            vp_size=self.config.virtual_pipeline_model_parallel_size,
-            vp_stage=self.vp_stage,
+            vp_size=vp_size,
+            vp_stage=vp_stage,
             min_offloaded_tensor_size=self.config.min_offloaded_tensor_size,
             delta_offload_bytes_across_pp_ranks=self.config.delta_offload_bytes_across_pp_ranks,
             activation_offload_fraction=self.config.activation_offload_fraction,
@@ -986,6 +1012,22 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             else rotary_pos_emb
         )
 
+        prefix_packet = None
+        if uses_split_mtp_heads(self.config) and self.post_process:
+            if in_inference_mode or not compute_mtp_loss or inference_context is not None:
+                raise ValueError("The split MTP packet requires a training or loss evaluation call")
+            prefix_packet = self.decoder.input_tensor
+            width = (
+                (1 + self.config.loop_ring_mtp_split_depth) * self.config.hidden_size
+                + self.config.kv_lora_rank
+                + self.config.qk_pos_emb_head_dim
+            )
+            if prefix_packet is None or prefix_packet.ndim != 3 or prefix_packet.size(-1) != width:
+                raise ValueError("Invalid MTP packet on the loss stage")
+            self.decoder.set_input_tensor(
+                prefix_packet[..., : self.config.hidden_size].contiguous()
+            )
+
         # Run decoder.
         backbone_context = (
             torch.no_grad()
@@ -1113,6 +1155,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                     fields, max_offset=max_offset
                 )
             mtp_hidden_states = self.mtp(
+                **({"prefix_packet": prefix_packet} if prefix_packet is not None else {}),
                 input_ids=mtp_inputs.input_ids,
                 position_ids=mtp_inputs.position_ids,
                 hidden_states=mtp_inputs.hidden_states,
@@ -1155,10 +1198,10 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                     # Non-block scope: direct assignment; the controller will set
                     # this back to None after reading to allow GC.
                     inference_context.mtp_decoder_hidden_states = hidden_states
-            elif mtp_forward_ran:
-                assert mtp_inputs is not None
+            elif mtp_inputs is not None:
                 # For RL (labels is None), process_mtp_loss derives labels from
                 # input_ids to match the SFT label format.
+                output_weight = materialize_gtp_output_weight(self.output_layer, output_weight)
                 hidden_states = process_mtp_loss(
                     hidden_states=mtp_hidden_states,
                     labels=mtp_inputs.labels,

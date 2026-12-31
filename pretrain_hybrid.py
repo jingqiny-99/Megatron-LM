@@ -30,6 +30,7 @@ from megatron.core.package_info import __version__ as mcore_version
 from megatron.core.parallel_state import get_context_parallel_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.rerun_state_machine import get_rerun_state_machine
+from megatron.core.transformer.loop.guards import uses_split_mtp_heads
 from megatron.core.transformer.multi_token_prediction import (
     mtp_on_this_rank as mtp_on_this_rank_func,
 )
@@ -116,6 +117,8 @@ def get_batch(data_iterator, vp_stage=None, pg_collection: Optional[ProcessGroup
             mtp_on_this_rank=mtp_on_this_rank_func(
                 layout=cfg.model.transformer.pipeline_model_parallel_layout,
                 mtp_num_layers=cfg.model.transformer.mtp_num_layers,
+                shifted_heads=uses_split_mtp_heads(cfg.model.transformer),
+                include_loss_stage=True,
                 ignore_virtual=False,
                 vp_stage=vp_stage,
                 pp_group=pg_collection.pp,
@@ -162,6 +165,8 @@ def get_batch(data_iterator, vp_stage=None, pg_collection: Optional[ProcessGroup
     mtp_on_this_rank = mtp_on_this_rank_func(
         layout=cfg.model.transformer.pipeline_model_parallel_layout,
         mtp_num_layers=cfg.model.transformer.mtp_num_layers,
+        shifted_heads=uses_split_mtp_heads(cfg.model.transformer),
+        include_loss_stage=True,
         ignore_virtual=False,
         vp_stage=vp_stage,
         pp_group=pp_group,
@@ -552,10 +557,34 @@ if __name__ == "__main__":
         args, model_cfg, data_cfg=gpt_data_config_from_args(args)
     )
     set_run_config(full_config)
+    get_embedding_ranks = None
+    if uses_split_mtp_heads(full_config.model.transformer):
+        # Include the embedding and recurrent MTP stages. Include the output
+        # stage only when its projection shares the input embedding weight.
+        from pretrain_gpt import get_embedding_ranks
+
     pretrain(
         full_config,
         train_valid_test_datasets_provider,
         ModelType.encoder_or_decoder,
         forward_step,
         store=store,
+        get_embedding_ranks=get_embedding_ranks,
     )
+    transformer = full_config.model.transformer
+    if torch.distributed.is_initialized() and (
+        transformer.cuda_graph_impl == "full_iteration" or transformer.glm54_release_gate
+    ):
+        if transformer.glm54_release_gate:
+            torch.cuda.synchronize()
+            torch.distributed.barrier()
+        if transformer.moe_megakernel_backend == "te":
+            from megatron.core.transformer.moe.megakernel.te_fused_moe_op.backend import (
+                finalize_epco,
+            )
+
+            finalize_epco()
+        # pretrain has released the captured graphs on every rank. Close the
+        # remaining NCCL groups in PyTorch's collective order while all ranks
+        # are alive, before the interpreter starts destroying their references.
+        torch.distributed.destroy_process_group()

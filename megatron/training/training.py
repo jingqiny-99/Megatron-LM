@@ -6974,6 +6974,13 @@ def train(
     eval_iterations = 0
     # Wrap forward_backward_func for Full iteration CUDA graph
     forward_backward_func = get_forward_backward_func(schedule_pg_collection=pg_collection)
+    if cfg.model.transformer.loop_schedule == "ring":
+        from megatron.core.transformer.loop.ring_pp import forward_backward_loop_ring
+        forward_backward_func = forward_backward_loop_ring
+    if cfg.model.transformer.gtp_visit_prefetch:
+        forward_backward_func = _with_gtp_visit_prefetch(
+            forward_backward_func, torch.distributed.group.WORLD
+        )
     if cfg.model.transformer.cuda_graph_impl == "full_iteration":
         thd_batch_preparation_fn = None
         if args.sequence_packing_scheduler is not None:
@@ -7838,6 +7845,9 @@ def evaluate(
         eval_micro_batch_size * cfg.get_batch_parallel_size()
     )
     forward_backward_func = get_forward_backward_func(schedule_pg_collection=pg_collection)
+    if cfg.model.transformer.loop_schedule == "ring":
+        from megatron.core.transformer.loop.ring_pp import forward_backward_loop_ring
+        forward_backward_func = forward_backward_loop_ring
     # Reductions source per-rank groups from the model (encoder rank -> encoder groups).
     eval_pgc = get_attr_wrapped_model(model[0], "pg_collection")
     if eval_pgc is None:
