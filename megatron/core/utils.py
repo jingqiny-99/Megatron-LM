@@ -1260,6 +1260,7 @@ def make_tp_sharded_tensor_for_checkpoint(
             new_offsets.append((prepend_axis_num, dp_rank, dp_size))
 
     gtp_pad_length = 0  # overwritten below for GTP params
+    gtp_remat_size = 1
 
     # GTP: a GTP param additionally shards out_features (axis 0) by 1/gtp_remat. Layer that
     # split onto TP offset — mirrors make_sharded_tensors_for_checkpoint_with_gtp_remat so direct
@@ -1296,8 +1297,7 @@ def make_tp_sharded_tensor_for_checkpoint(
             # over FP8 bytes). Dequantize to real BF16 so the checkpoint stores portable
             # high-precision values, not raw FP8 bytes mislabeled as BF16. Offsets above were
             # already read from the FP8 param's GTP attrs; shape is preserved by dequantize.
-            # (dequantize_gtp_native_fp8 restores the base FP8 class for the dequantize call —
-            # TE's tex.dequantize does not recognize the dynamic GTP_<Fp8Tensor> subclass.)
+            # dequantize_gtp_native_fp8 also handles older TE releases that reject subclasses.
             if is_float8tensor(tensor):
                 fp8_param = tensor
                 tensor = dequantize_gtp_native_fp8(tensor)
@@ -1324,6 +1324,8 @@ def make_tp_sharded_tensor_for_checkpoint(
     # Plain attribute (not a ShardedTensor field, so DCP never serializes it): global_shape minus
     # this gives the true unpadded dim0. Read later by grant_shape_mismatch_for_gtp_padding.
     sharded_tensor.gtp_pad_length = gtp_pad_length
+    # Fused FC1 uses this to recover the TP-local gate/up split after weight dequantization.
+    sharded_tensor.gtp_size = gtp_remat_size
     return sharded_tensor
 
 

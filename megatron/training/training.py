@@ -6706,6 +6706,37 @@ def _resolve_thd_static_batch_pg_collection(pg_collection, model_pg_collection=N
     return pg_collection
 
 
+def _with_gtp_visit_prefetch(schedule, agreement_group):
+    """Discover the serial schedule once, then replay it in eager mode or at graph capture."""
+    from megatron.core.tensor_parallel.gtp_visits import VisitSchedule
+
+    visits = VisitSchedule()
+
+    @functools.wraps(schedule)
+    def run(*args, **kwargs):
+        if kwargs.get("forward_only", False):
+            return schedule(*args, **kwargs)
+        capturing = torch.cuda.is_current_stream_capturing()
+        with visits.update(kwargs["num_microbatches"], capture=capturing):
+            result = schedule(*args, **kwargs)
+        if not visits.certified:
+            # All ranks must certify the ordered calls before speculative communication.
+            # The discovery update does only demand gathers. Never vote inside a graph.
+            local = torch.tensor(
+                list(bytes.fromhex(visits.signature)),
+                dtype=torch.uint8,
+                device=torch.cuda.current_device(),
+            )
+            signatures = local.new_empty(local.numel() * agreement_group.size())
+            torch.distributed.all_gather_into_tensor(signatures, local, group=agreement_group)
+            if not torch.all(signatures.view(-1, local.numel()) == local).item():
+                raise RuntimeError("Dense GTP weight access sequences differ across ranks")
+            visits.certify(visits.signature)
+        return result
+
+    return run
+
+
 def train(
     forward_step_func,
     model,

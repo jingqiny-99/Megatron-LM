@@ -787,6 +787,14 @@ def forward_backward_no_pipelining(
     if no_sync_func is None:
         no_sync_func = contextlib.nullcontext
 
+    visits = None
+    if not forward_only and getattr(config, "gtp_visit_prefetch", False):
+        from megatron.core.tensor_parallel.gtp_visits import active_schedule
+
+        visits = active_schedule()
+        if visits is None:
+            raise RuntimeError("Visit prefetch requires a scheduled training update")
+
     model_type = get_model_type(model)
 
     forward_data_store = []
@@ -813,6 +821,8 @@ def forward_backward_no_pipelining(
     else:
         with no_sync_func():
             for i in range(num_microbatches - 1):
+                if visits is not None:
+                    visits.begin_microbatch()
                 output_tensor, num_tokens = forward_step(
                     forward_step_func,
                     data_iterator,
@@ -829,6 +839,8 @@ def forward_backward_no_pipelining(
                 total_num_tokens += num_tokens
                 if not forward_only:
                     backward_step(input_tensor, output_tensor, output_tensor_grad, config)
+                    if visits is not None:
+                        visits.end_microbatch()
                     # Release the autograd graph head before the next forward_step.
                     # Without this, the previous microbatch's output_tensor stays
                     # live until the next iteration rebinds the variable, deferring
@@ -838,6 +850,8 @@ def forward_backward_no_pipelining(
                     del output_tensor
         # Run computation for last microbatch out of context handler (want to
         # synchronize gradients).
+        if visits is not None:
+            visits.begin_microbatch()
         output_tensor, num_tokens = forward_step(
             forward_step_func,
             data_iterator,
@@ -858,6 +872,8 @@ def forward_backward_no_pipelining(
 
         if not forward_only:
             backward_step(input_tensor, output_tensor, output_tensor_grad, config)
+            if visits is not None:
+                visits.end_microbatch()
             del output_tensor
 
     if config.finalize_model_grads_func is not None and not forward_only:

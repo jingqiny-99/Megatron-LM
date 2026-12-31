@@ -56,7 +56,14 @@ from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     symmetric_wgrad_pool,
     uses_gtp_symm_pool,
 )
-from megatron.core.utils import ensure_params_ready, log_single_rank, resolve_gtp_pad_for_alignment
+from megatron.core.utils import (
+    ensure_params_ready,
+    is_te_min_version,
+    log_single_rank,
+    resolve_gtp_pad_for_alignment,
+)
+
+from . import gtp_visits
 
 logger = logging.getLogger(__name__)
 
@@ -118,9 +125,55 @@ except (ImportError, ModuleNotFoundError):
     nvtx_range_pop = nvtx_range_push = round_up_to_nearest_multiple = MagicMock()
     HAVE_TE = False
 
-# TE's name says fp8, but the flag it returns is set for BF16 activation recompute too (the
-# FP8-gated helper is `is_fp8_activation_recompute_enabled`). Alias it so call sites read right.
-in_activation_recompute_phase = in_fp8_activation_recompute_phase
+# Ring training is serialized within a process. Its interleaved backward
+# executes Python on an autograd worker, so the step switch is process-local.
+_CHECKPOINTED_RING = False
+
+
+def in_activation_recompute_phase():
+    """Account for both TE replay and ordinary Loop torch checkpoints.
+
+    Non-reentrant Loop replay runs inside backward without entering TE's
+    FP8 checkpoint context. Its forward gather therefore needs its own
+    replay storage while a dgrad gather can remain in flight for the same
+    logical weight. Never touch the dgrad ticket to service this replay.
+    """
+    if in_fp8_activation_recompute_phase():
+        return True
+    # Lazy import keeps the tensor-parallel initialization order unchanged.
+    from megatron.core.transformer.forward_replay import in_forward_replay
+
+    return in_forward_replay()
+
+
+@contextmanager
+def checkpointed_ring_gathers():
+    """Verify ticket lineage during warmup and while emitting the full graph.
+
+    All reads and writes for one step are in a single graph. Discard the host
+    ledger at each boundary. A pending handoff from a prior optimizer version
+    then fails verification and takes the native demand path. The captured
+    waits and any demand gathers replay without a Python callback.
+    """
+    global _CHECKPOINTED_RING
+    if _CHECKPOINTED_RING or not _FULL_ITERATION:
+        raise RuntimeError("Checkpointed GTP ring requires one full-iteration schedule")
+    if not GTP_CONFIG.verify_prefetched_gathers:
+        raise RuntimeError("Checkpointed GTP ring requires gather lineage verification")
+    _GATHER_LEDGER.clear()
+    _CHECKPOINTED_RING = True
+    try:
+        if torch.cuda.is_current_stream_capturing():
+            # A first demand gather fences the AG stream before any prefetch.
+            # Fork all warmup streams into this graph before that reverse wait.
+            # The normal pre-DDP fence joins every stream, including idle ones.
+            origin = torch.cuda.current_stream()
+            for side in (*_AG_STREAMS.values(), *_RS_STREAMS.values()):
+                side.wait_stream(origin)
+        yield
+    finally:
+        _CHECKPOINTED_RING = False
+        _GATHER_LEDGER.clear()
 
 
 class GTPChain(str, Enum):
@@ -439,6 +492,57 @@ _wgrad_buf_pool: Dict[tuple, list] = {}
 _GTP_GROUPED_BUF_PARITY_COUNTER: Dict[tuple, int] = {}
 
 
+class _GatherLedger:
+    """Track the last gather into each pooled buffer across repeated visits.
+
+    Distinct weights with the same shape can alias a ticket. A consumer
+    may reuse a prefetch only if the latest write still matches its exact
+    weight, slot and issue serial. All writers share the same AG stream
+    or wait on it before writing. Clear these identities on cache reset.
+    """
+
+    def __init__(self):
+        self._serial = 0
+        # id(buffer) -> (id(weight), slot, serial) of the last gather written into the buffer.
+        self._holder: Dict[int, tuple] = {}
+        # (id(weight), slot) -> serial of the weight's prefetch not yet consumed.
+        self._pending: Dict[tuple, int] = {}
+
+    def record(self, weight, slot: str, buffer, prefetch: bool) -> None:
+        """Stamp ``buffer`` with a gather of ``weight`` for ``slot``; ``prefetch``: issued
+        ahead of its consume (pending until ``take``), else consumed on the spot."""
+        self._serial += 1
+        self._holder[id(buffer)] = (id(weight), slot, self._serial)
+        if prefetch:
+            self._pending[(id(weight), slot)] = self._serial
+        else:
+            self._pending.pop((id(weight), slot), None)
+
+    def is_current(self, weight, slot: str, buffer) -> bool:
+        """True if ``weight`` has a pending prefetch of ``slot`` and ``buffer`` still holds it."""
+        serial = self._pending.get((id(weight), slot))
+        return serial is not None and self._holder.get(id(buffer)) == (id(weight), slot, serial)
+
+    def take(self, weight, slot: str, buffer) -> bool:
+        """Consume ``weight``'s pending prefetch of ``slot``; ``is_current`` before it."""
+        current = self.is_current(weight, slot, buffer)
+        self._pending.pop((id(weight), slot), None)
+        return current
+
+    def clear(self) -> None:
+        """Forget every buffer and pending prefetch."""
+        self._holder.clear()
+        self._pending.clear()
+
+
+_GATHER_LEDGER = _GatherLedger()
+
+
+def _gather_slot(fwd: bool, recompute: bool = False) -> str:
+    """The ``_GatherLedger`` slot of a gather."""
+    return "recompute" if recompute else ("fwd" if fwd else "bwd")
+
+
 def _alloc_symmetric_wgrad_buffer(weight, dtype, device) -> torch.Tensor:
     """Padded send buffer from the registered recycling pool, pad tail zeroed (the RS
     sends the whole buffer, and a recycled buffer may hold stale rows)."""
@@ -555,6 +659,8 @@ def get_ag_stream(chain_id: str = GTPChain.GRAPHED.value, group=None) -> torch.c
     key = _stream_key(chain_id, group)
     if key not in _AG_STREAMS:
         _AG_STREAMS[key] = torch.cuda.Stream()
+        if _CHECKPOINTED_RING and torch.cuda.is_current_stream_capturing():
+            _AG_STREAMS[key].wait_stream(torch.cuda.current_stream())
     return _AG_STREAMS[key]
 
 
@@ -563,6 +669,8 @@ def get_rs_stream(chain_id: str = GTPChain.GRAPHED.value, group=None) -> torch.c
     key = _stream_key(chain_id, group)
     if key not in _RS_STREAMS:
         _RS_STREAMS[key] = torch.cuda.Stream()
+        if _CHECKPOINTED_RING and torch.cuda.is_current_stream_capturing():
+            _RS_STREAMS[key].wait_stream(torch.cuda.current_stream())
     return _RS_STREAMS[key]
 
 
@@ -588,6 +696,15 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     # Before the drain: wait_async_comms() waits without adding, losing the result.
     if not torch.cuda.is_current_stream_capturing():
         _collect_inflight_wgrad_reduce_scatters()
+    if _CHECKPOINTED_RING:
+        # A physical chunk can finish with a deferred reduction whose static
+        # successor ran on another visit. Finish and add only actual pending
+        # results, once, before the ordinary stream joins and DDP reduction.
+        # The AG handle and RS handle can share a weight, so the in-flight
+        # handle set alone is insufficient for this last-use fence.
+        for weight in _GTP_PARAMS:
+            if weight._wgrad_rs_handle is not None:
+                weight._finish_inflight_reduce_scatter()
     wait_async_comms()
     cur = torch.cuda.current_stream()
     # Join the async AG/RS side streams for both the eager and CUDA-graph capture paths.
@@ -639,6 +756,13 @@ class GTPRematConfig:
     # TODO: Infer each domain's ring size automatically.
     graph_wgrad_ring_size: int = 2
     eager_wgrad_ring_size: int = 2
+    # Treat the static chains as hints. A consume takes a prefetched
+    # buffer only if that buffer still holds the gather issued for this weight and direction
+    # since its last consume (_GatherLedger); otherwise it gathers on demand, after the AG
+    # stream's queued gathers (they may write the same shared buffer). Needed when a weight is
+    # consumed more often, or in another order, than the chains assume: a loop model runs its
+    # core weights once per round, in the forward and again in the recompute. Off by default.
+    verify_prefetched_gathers: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -652,8 +776,16 @@ def update_gtp_config(**kwargs):
         setattr(GTP_CONFIG, key, value)
 
 
-def _num_microbatches_can_change() -> bool:
-    """True when num_microbatches can change mid-run (--step-batch-size-schedule)."""
+def _num_microbatches_can_change(model=None) -> bool:
+    """Whether the number of executed microbatches can change between steps."""
+    # Packing changes execution rounds even with a constant global batch size.
+    # The output-head accumulation window learns its length from the previous
+    # step, so it must not predict the final backward from that count here.
+    while model is not None:
+        config = getattr(model, "config", None)
+        if getattr(config, "sequence_packing_scheduler", None) is not None:
+            return True
+        model = getattr(model, "module", None)
     # Lazy: a module-scope import here can silently flip HAVE_GTP to False.
     from megatron.core import num_microbatches_calculator as nmb
 
@@ -670,7 +802,7 @@ def tag_gtp_params_with_names(model):
     """
     # Off under a stepped batch schedule: a rising consume count double-fires grad-ready and
     # drops a contribution (see _is_last_expected_consume).
-    accum_ok = not _num_microbatches_can_change()
+    accum_ok = not _num_microbatches_can_change(model)
     for name, param in model.named_parameters():
         if is_gtp_param(param):
             param._debug_name = name
@@ -1093,7 +1225,8 @@ def _gtp_native_fp8_subclass(base_cls: type) -> type:
     """Cached ``base_cls`` subclass + GTPShardedParam's methods (isinstance(base_cls) kept True).
 
     CRITICAL: skip names already in the FP8 MRO — a GTPShardedParam method shadowing one TE needs
-    (e.g. get_data_tensors) silently freezes optimizer updates.
+    (e.g. get_data_tensors) silently freezes optimizer updates. The explicit detach
+    adapter below retains TE's storage behavior and adds only a GTP owner reference.
     """
     sub = _GTP_NATIVE_FP8_SUBCLASSES.get(base_cls)
     if sub is None:
@@ -1105,6 +1238,16 @@ def _gtp_native_fp8_subclass(base_cls: type) -> type:
             for k, v in vars(GTPShardedParam).items()
             if k not in _GTP_SUBCLASS_SKIP and k not in base_mro_names
         }
+
+        def detach(self):
+            # Autograd detaches tensors returned by saved-tensor hooks. TE's detach keeps
+            # the FP8 storage and this subclass, but not GTP's mutable runtime state.
+            # Point the copy at the live weight instead of copying handles/chain links.
+            alias = base_cls.detach(self)
+            alias._gtp_saved_weight_owner = getattr(self, "_gtp_saved_weight_owner", self)
+            return alias
+
+        ns["detach"] = detach
         # Share the (class-level) prefetch chain-state dicts with GTPShardedParam.
         ns["_chain_state"] = GTPShardedParam._chain_state
         ns["_recompute_chain_state"] = GTPShardedParam._recompute_chain_state
@@ -1119,12 +1262,12 @@ def is_gtp_param(param) -> bool:
 
 
 def dequantize_gtp_native_fp8(param):
-    """Dequantize a native-FP8 GTP param to a plain BF16 tensor (used at the checkpoint boundary).
-
-    TE's ``tex.dequantize`` dispatches on the *exact* FP8 class and rejects our dynamic
-    ``GTP_<Fp8TensorClass>`` subclass, so restore the base FP8 class for the call and reclass after.
-    """
+    """Dequantize a native-FP8 GTP shard, retaining compatibility with older TE dispatch."""
     from megatron.core.fp8_utils import dequantize_fp8_tensor
+
+    # TE #3393 enables subclass dispatch in 2.20; prerelease builds may lack the fix.
+    if is_te_min_version("2.20"):
+        return dequantize_fp8_tensor(param)
 
     sub_cls = type(param)
     base_cls = sub_cls.__mro__[1]  # _gtp_native_fp8_subclass builds type("GTP_X", (base_cls,), ...)
@@ -1137,13 +1280,15 @@ def dequantize_gtp_native_fp8(param):
 
 @contextmanager
 def gtp_native_fp8_load_context(module):
-    """Restore the base FP8 class on native-FP8 GTP params under ``module`` for a load copy.
+    """Allow checkpoint copies into native-FP8 GTP shards on older TE.
 
-    ``load_state_dict`` does ``param.copy_(bf16)`` -> TE ``convert_and_update_tensor``, whose
-    ``IsMXFP8Tensor`` C++ check rejects our dynamic subclass (the load-side twin of
-    :func:`dequantize_gtp_native_fp8`). Presenting the base class lets TE re-quantize into the FP8
-    storage; instance attrs live in ``__dict__`` and survive the swap, so the GTP surface persists.
+    TE >= 2.20 accepts GTP subclasses directly. Earlier versions temporarily need
+    the base FP8 class, as in :func:`dequantize_gtp_native_fp8`.
     """
+    if is_te_min_version("2.20"):
+        yield
+        return
+
     from megatron.core.fp8_utils import is_float8tensor
 
     swapped = []
@@ -1312,6 +1457,8 @@ def _init_gtp_runtime_attrs(obj):
     obj._rs_a2a_bufs = None  # all-to-all scratch held by an in-flight fp32-accum RS
     # Symmetric wgrad slot
     obj._wgrad_symm_slot = None
+    # Padded send buffer widen_wgrad_for_reduce_scatter wrote into; consumed by _prepare.
+    obj._wgrad_padded_send = None
     # Padding
     obj.pad_length = 0
     # Debug
@@ -1706,14 +1853,14 @@ class GTPShardedParam(torch.nn.Parameter):
         #
         #    Forward only: backward re-reads what forward published, and recompute runs inside
         #    backward where a dispatch could gather into the grad-aliased buffer.
-        if fwd and not in_activation_recompute_phase():
+        if fwd and not recompute and not in_activation_recompute_phase():
             register_capture_params_to_ensure_ready(weights)
             ensure_params_ready(weights)
 
-        # 1. Transition state for async gathers. Skip during recompute-forward: it gathers
-        #    rowwise (_ag_ticket_fwd) while a bwd-chain prefetch may hold an in-flight columnwise
+        # 1. Transition state for async gathers. Skip during recompute-forward:
+        #    they gather rowwise while a bwd-chain prefetch may hold an in-flight columnwise
         #    AG state (_ag_ticket_bwd) on the same weight — clobbering breaks the dgrad consume.
-        if GTP_CONFIG.check_param_states and not in_activation_recompute_phase():
+        if GTP_CONFIG.check_param_states and not recompute and not in_activation_recompute_phase():
             new_state = GTPWeightState.ASYNC_WAIT if async_op else GTPWeightState.DATA_READY_SYNC
             for w in weights:
                 w._set_state(new_state)
@@ -1778,6 +1925,10 @@ class GTPShardedParam(torch.nn.Parameter):
                     p._ag_ticket_bwd = cache.reserve(p, dt, fwd=False)
                 out_buffers.append(cache.get(p._ag_ticket_bwd))
 
+        visits = gtp_visits.current(self)
+        if visits is not None:
+            visits.issued(self, _gather_slot(fwd, recompute), async_op, out_buffers, _GATHER_LEDGER)
+
         # 5. Communicate.
         gtp_remat_group = self._cached_gtp_remat_group
         if gtp_remat_group is None:
@@ -1788,6 +1939,18 @@ class GTPShardedParam(torch.nn.Parameter):
             assert len(set(id(b) for b in out_buffers)) == len(
                 out_buffers
             ), "Duplicate output buffers in batched all-gather — experts need distinct cache keys"
+
+        if self._verify_gathers():
+            if not async_op:
+                # An on-demand gather writes on the caller's stream into a buffer that a gather
+                # queued on the AG stream (another weight's prefetch, one this consume will not
+                # use) may still be writing: order it after them.
+                torch.cuda.current_stream().wait_stream(
+                    get_ag_stream(self.chain_id, gtp_remat_group)
+                )
+            slot = _gather_slot(fwd, recompute)
+            for w, buf in zip(weights, out_buffers):
+                _GATHER_LEDGER.record(w, slot, buf, prefetch=async_op)
 
         # ASYNC AG: issue on ag_stream so its tail reflects the collective's full lifecycle
         # (what external wait_stream(ag_stream) drains depend on). The explicit outer→ag_stream
@@ -1891,6 +2054,37 @@ class GTPShardedParam(torch.nn.Parameter):
         """
         return self._prefetch_handle is not None or getattr(self, "_already_ag_drained", False)
 
+    def _verify_gathers(self) -> bool:
+        """True when consumes check their prefetched buffers (``_GatherLedger``): with
+        ``GTP_CONFIG.verify_prefetched_gathers``, on eager chains outside CUDA-graph capture
+        (a captured schedule replays without the host-side check)."""
+        if _CHECKPOINTED_RING:
+            return True
+        return (
+            GTP_CONFIG.verify_prefetched_gathers
+            and not _chain_is_graphed(self.chain_id)
+            and not torch.cuda.is_current_stream_capturing()
+        )
+
+    def _prefetched_buffers_current(self, slot: str, consume: bool = True) -> bool:
+        """True if every buffer of this weight's ``slot`` (every expert of a grouped weight)
+        still holds the weight's pending prefetch; ``consume`` also retires the pending entries
+        in the ledger (a consume), else only looks (a peek)."""
+        cache = get_global_GTP_cache()
+        ticket_attr = {
+            "fwd": "_ag_ticket_fwd",
+            "bwd": "_ag_ticket_bwd",
+            "recompute": "_ag_ticket_recompute",
+        }[slot]
+        check = _GATHER_LEDGER.take if consume else _GATHER_LEDGER.is_current
+        current = True
+        for w in self._weights:
+            ticket = getattr(w, ticket_attr)
+            # Check every expert, so a consume leaves none with a stale pending entry.
+            if ticket is None or not check(w, slot, cache.get(ticket)):
+                current = False
+        return current
+
     def _get_prefetched_weight(self, fwd):
         # Stale-read guard: state must reflect an AG issued for this cycle;
         # otherwise cache.get() would return the prior iter's AG buffer.
@@ -1917,6 +2111,10 @@ class GTPShardedParam(torch.nn.Parameter):
         else:
             # Intra-graph or eager consume: drain inline.
             self._wait_param_gather()
+        if self._verify_gathers() and not self._prefetched_buffers_current(_gather_slot(fwd)):
+            # The prefetch was issued for the other direction, or a later gather of another
+            # weight has rewritten the shared buffer: gather this consume's weight now.
+            return self._all_gather_weight_on_demand(fwd)
         self.ag_event.wait()
 
         # Retrieve prefetched results from cache
@@ -1961,6 +2159,18 @@ class GTPShardedParam(torch.nn.Parameter):
             )
         if not GTP_CONFIG.weight_prefetch:
             return self._all_gather_weight_on_demand(fwd)
+        visits = gtp_visits.current(self)
+        if visits is not None:
+            visits.enter(self, _gather_slot(fwd), peek=True)
+        if (
+            self._prefetch_available()
+            and self._verify_gathers()
+            and not self._prefetched_buffers_current(_gather_slot(fwd), consume=False)
+        ):
+            # A prefetch exists, but not of this direction or no longer in its buffer: retire it
+            # and issue this weight's own, as at a chain head.
+            self._wait_param_gather()
+            self._already_ag_drained = False
         if not self._prefetch_available():
             nvtx_label = self._debug_name + (".fwd" if fwd else ".bwd") + ".peek"
             _, handle = self._all_gather_weight(async_op=True, fwd=fwd, nvtx_label=nvtx_label)
@@ -2000,6 +2210,11 @@ class GTPShardedParam(torch.nn.Parameter):
             self._recompute_already_drained = False
         else:
             self._wait_recompute_param_gather()
+        if self._verify_gathers() and not self._prefetched_buffers_current("recompute"):
+            # No recompute-chain prefetch was issued for this consume (the chain links the first
+            # backward's recompute order, which a later replay need not follow), or its buffer
+            # was rewritten since: gather on demand into the recompute buffer.
+            return self._all_gather_weight_on_demand(True, recompute=True)
         self._recompute_ag_event.wait()
 
         result = []
@@ -2029,23 +2244,27 @@ class GTPShardedParam(torch.nn.Parameter):
 
         # A successor's prefetch or a peek's own AG: either way an AG was issued for this
         # consume (the chain tail only ever has the latter).
+        visits = gtp_visits.current(self)
+        if visits is not None:
+            visits.enter(self, "bwd")
         if GTP_CONFIG.weight_prefetch and self._prefetch_available():
             result = self._get_prefetched_weight(False)
         else:
             result = self._all_gather_weight_on_demand(False)
+        if visits is not None:
+            visits.consumed(self, "bwd", get_global_GTP_cache())
 
+        target = self.prev_w
+        if visits is not None:
+            target = visits.target(self, "bwd", get_global_GTP_cache())
         if (
             GTP_CONFIG.weight_prefetch
-            and self.prev_w is not None
-            and self.prev_w._need_weight_prefetch
-            and self.prev_w._need_weight_prefetch_bwd
+            and target is not None
+            and target._need_weight_prefetch
+            and target._need_weight_prefetch_bwd
         ):
-            # Pre-AG work (quantize, ticket lookup) runs on caller's stream; the NCCL collective
-            # is wrapped on ag_stream inside _all_gather_weight (see its async/sync gate).
-            _, handle = self.prev_w._all_gather_weight(
-                async_op=True, fwd=False, nvtx_label=nvtx_label
-            )
-            self.prev_w._prefetch_handle = handle
+            _, handle = target._all_gather_weight(async_op=True, fwd=False, nvtx_label=nvtx_label)
+            target._prefetch_handle = handle
 
         # The unsharded tensor has been returned, no pending work so reset state to NONE
         if GTP_CONFIG.check_param_states:
@@ -2082,8 +2301,20 @@ class GTPShardedParam(torch.nn.Parameter):
             type(self).flush_recompute_link_tables()
 
         # Consume current weight.
-        if use_recompute_chain and self._recompute_prev is not None:
-            result = self._get_recompute_prefetched_weight()
+        visits = gtp_visits.current(self)
+        slot = "recompute" if in_recompute else "fwd"
+        if visits is not None:
+            visits.enter(self, slot)
+        if use_recompute_chain and (
+            visits.ready_replay(self, get_global_GTP_cache())
+            if visits is not None
+            else self._recompute_prev is not None
+        ):
+            if visits is not None and not gtp_visits.has_replay(self):
+                cached = get_global_GTP_cache().get(self._ag_ticket_recompute)
+                result = self._strip_padding(cached).detach().requires_grad_(self.requires_grad)
+            else:
+                result = self._get_recompute_prefetched_weight()
         elif not in_recompute and GTP_CONFIG.weight_prefetch and self._prefetch_available():
             # A predecessor's prefetch or a peek's own AG (chain head, first iteration, MTP
             # second consume): an AG was issued for this consume either way.
@@ -2096,33 +2327,27 @@ class GTPShardedParam(torch.nn.Parameter):
                 recompute=True,
                 recompute_prev=(
                     self._recompute_prev
-                    or type(self)._get_recompute_chain_state(self.chain_id)["last_weight"]
+                    if self._recompute_prev is not None
+                    else type(self)._get_recompute_chain_state(self.chain_id)["last_weight"]
                 ),
             )
         else:
             # On-demand: fwd chain head or first-iter build. Deliberately called with the
             # original signature so the recompute plumbing never perturbs the fwd path.
             result = self._all_gather_weight_on_demand(True)
+        if visits is not None:
+            visits.consumed(self, slot, get_global_GTP_cache())
 
         # Prefetch next weight on the matching chain.
-        if (
-            use_recompute_chain
-            and self._recompute_next is not None
-            and self._recompute_next._need_weight_prefetch
-        ):
-            self._recompute_prefetch_next(self._recompute_next, nvtx_label=nvtx_label)
-        elif (
-            not in_recompute
-            and GTP_CONFIG.weight_prefetch
-            and self.next_w is not None
-            and self.next_w._need_weight_prefetch
-        ):
-            # Pre-AG work on caller; NCCL wrap lives at the collective site
-            # inside _all_gather_weight. See all_gather_and_prefetch_bwd.
-            _, handle = self.next_w._all_gather_weight(
-                async_op=True, fwd=fwd, nvtx_label=nvtx_label
-            )
-            self.next_w._prefetch_handle = handle
+        target = self._recompute_next if in_recompute else self.next_w
+        if visits is not None:
+            target = visits.target(self, slot, get_global_GTP_cache())
+        if GTP_CONFIG.weight_prefetch and target is not None and target._need_weight_prefetch:
+            if in_recompute:
+                self._recompute_prefetch_next(target, nvtx_label=nvtx_label)
+            else:
+                _, handle = target._all_gather_weight(async_op=True, fwd=fwd, nvtx_label=nvtx_label)
+                target._prefetch_handle = handle
 
         # Unsharded tensor returned, no pending work → reset state to NONE. Skip during recompute:
         # a bwd-chain prefetch may hold an in-flight AG state this weight's later dgrad needs.
@@ -2265,6 +2490,76 @@ class GTPShardedParam(torch.nn.Parameter):
             self._wgrad_symm_slot = buf
             return buf[: self._unsharded_shape[0]]
         return _wgrad_pool_get(self._unsharded_shape, self.main_grad.dtype, self.device)
+
+    def _rs_uses_fp32_accumulation(self) -> bool:
+        """Whether this weight's reduce-scatter runs the fp32-accumulating all-to-all.
+
+        Skipped at group size <= 2 and on symm-registered groups. Shared by _reduce_scatter and
+        widen_wgrad_for_reduce_scatter, so the two cannot disagree on the path.
+        """
+        return (
+            GTP_CONFIG.reduce_scatter_with_fp32_accumulation
+            and self.group.size() > 2
+            and not uses_gtp_symm_pool(self.group, collective="rs")
+        )
+
+    def _finish_inflight_reduce_scatter(self) -> None:
+        """Finish (wait and add into main_grad) this weight's previous async reduce-scatter.
+
+        MTP feeds embedding and output_layer into more than one GEMM per forward, so they get
+        more than one backward. The previous reduce-scatter may still be running: starting
+        another would reuse this weight's ticket, i.e. the same output buffer, and overwrite the
+        one handle we track -- discarding that gradient with no error. No-op when none is
+        in flight.
+        """
+        if GTP_CONFIG.async_reduction and self._wgrad_rs_handle is not None:
+            self._wait_reduce_scatter(finalize_grad=True)
+            # Accounted for here, so the cascade must not skip the next one.
+            self._already_finalized = False
+
+    def widen_wgrad_for_reduce_scatter(self, wgrad: torch.Tensor) -> torch.Tensor:
+        """Widen the embedding gradient before reduction, never after a BF16 sum.
+
+        Reuse ring and symmetric slots when present. Otherwise allocate the full
+        padded send buffer once and retain it until the previous asynchronous
+        reduction has been drained on the next use of the same embedding.
+        """
+        dtype = self.main_grad.dtype
+        if wgrad.dtype == dtype:
+            return wgrad  # e.g. BF16 main grads: nothing to widen, path unchanged
+        if (
+            getattr(self, "_gtp_graph_wgrad_ring_slot", None) is not None
+            or getattr(self, "_gtp_eager_wgrad_ring_slot", None) is not None
+        ):
+            return wgrad  # the ring slot's copy_ in _prepare already widens into main_grad dtype
+        if self._rs_uses_fp32_accumulation():
+            return wgrad  # the receiver sums each rank's BF16 contribution in FP32
+        if uses_gtp_symm_pool(self.group, collective="rs"):
+            if self._wgrad_accum_buf is not None:
+                # get_wgrad_tensor would hand back the accumulation buffer, not a send slot.
+                raise RuntimeError(
+                    f"[GTP] cannot widen a wgrad of {self._debug_name} while its pre-RS "
+                    "accumulation window is open."
+                )
+            buf = self.get_wgrad_tensor()  # registered padded slot, logical view
+            buf.copy_(wgrad)
+            return buf
+        if self._wgrad_padded_send is not None:
+            raise RuntimeError(
+                f"[GTP] the widened wgrad of {self._debug_name} was never reduce-scattered: "
+                "the previous backward aborted between widening and its reduce-scatter."
+            )
+        # A previous use's async reduce-scatter may still be reading its padded buffer: finish it
+        # before allocating the next one (wgrad_reduce_scatter would only do so after this call),
+        # so at most one padded main_grad-dtype buffer of this weight is live at a time.
+        self._finish_inflight_reduce_scatter()
+        rows = self._unsharded_shape[0]
+        padded = torch.empty(self._unsharded_shape_padded, dtype=dtype, device=wgrad.device)
+        if self.pad_length:
+            padded[rows:].zero_()
+        padded[:rows].copy_(wgrad)
+        self._wgrad_padded_send = padded
+        return padded[:rows]
 
     def register_ub_pool(self, pool: torch.cuda.MemPool) -> None:
         """Register the external pool backing this param's all-gather input on its group."""
@@ -2478,11 +2773,7 @@ class GTPShardedParam(torch.nn.Parameter):
         # fp32-accum all-to-all: skipped at size <= 2 and on symm-registered groups. Its shard
         # sum stays FP32 all the way into main_grad.add_, so a BF16 main_grad rounds once per
         # microbatch instead of once into a BF16 output and again on the add.
-        fp32_accumulation = (
-            GTP_CONFIG.reduce_scatter_with_fp32_accumulation
-            and self.group.size() > 2
-            and not uses_gtp_symm_pool(self.group, collective="rs")
-        )
+        fp32_accumulation = self._rs_uses_fp32_accumulation()
 
         if async_op:
             dtypes = [torch.float32 if fp32_accumulation else w.dtype for w in wgrads]
@@ -2575,8 +2866,9 @@ class GTPShardedParam(torch.nn.Parameter):
 
         Ring slots are sent but never released (their addresses must stay stable across
         iterations); the wgrad that fed them is released instead. A symmetric send
-        buffer is both sent and released (ownership transfer). Plain wgrads are sent
-        as-is (padded by copy if needed) and released themselves.
+        buffer is both sent and released (ownership transfer). A wgrad that
+        widen_wgrad_for_reduce_scatter wrote into its padded send buffer sends and releases that
+        buffer. Plain wgrads are sent as-is (padded by copy if needed) and released themselves.
         """
         send_bufs = []
         release_bufs = []
@@ -2607,6 +2899,22 @@ class GTPShardedParam(torch.nn.Parameter):
 
                     send_bufs.append(symm_slot)
                     release_bufs.append(symm_slot)
+                    continue
+
+                # widen_wgrad_for_reduce_scatter already wrote this wgrad into a padded
+                # main_grad-dtype send buffer: send that buffer, no pad copy.
+                padded_send = weight._wgrad_padded_send
+                if padded_send is not None:
+                    weight._wgrad_padded_send = None
+                    if wgrad.data_ptr() != padded_send.data_ptr():
+                        raise RuntimeError(
+                            f"[GTP] {weight._debug_name}: the wgrad handed to the reduce-scatter "
+                            "is not a view of the buffer widen_wgrad_for_reduce_scatter filled."
+                        )
+                    send_bufs.append(padded_send)
+                    # Untagged: the pool put and the symmetric free are no-ops, so dropping the
+                    # reference after the reduce-scatter frees it.
+                    release_bufs.append(padded_send)
                     continue
 
                 release_bufs.append(wgrad)
@@ -2657,14 +2965,8 @@ class GTPShardedParam(torch.nn.Parameter):
                 self._drain_next_w_reduce_scatter()
             return ret
 
-        # MTP feeds embedding and output_layer into more than one GEMM per forward, so they get
-        # more than one backward. The previous reduce-scatter may still be running: starting
-        # another would reuse this weight's ticket, i.e. the same output buffer, and overwrite
-        # the one handle we track -- discarding that gradient with no error. Finish it first.
-        if GTP_CONFIG.async_reduction and self._wgrad_rs_handle is not None:
-            self._wait_reduce_scatter(finalize_grad=True)
-            # Accounted for here, so the cascade below must not skip the next one.
-            self._already_finalized = False
+        # A weight with several backwards per forward (MTP): finish its previous RS first.
+        self._finish_inflight_reduce_scatter()
 
         if async_op is None:
             async_op = GTP_CONFIG.async_reduction and self.prev_w is not None
@@ -2751,11 +3053,13 @@ class GTPShardedParam(torch.nn.Parameter):
     # ------------------------------------------------------------------
     def materialize_group_for_forward(self):
         """Protocol: all-gather the group's shard(s) for the forward GEMM."""
-        return self.all_gather_and_prefetch(fwd=True)
+        owner = getattr(self, "_gtp_saved_weight_owner", self)
+        return owner.all_gather_and_prefetch(fwd=True)
 
     def materialize_group_for_backward(self, nvtx_label=None):
         """Protocol: re-materialize the group's weight(s) for the backward GEMMs."""
-        return self.all_gather_and_prefetch_bwd(nvtx_label=nvtx_label)
+        owner = getattr(self, "_gtp_saved_weight_owner", self)
+        return owner.all_gather_and_prefetch_bwd(nvtx_label=nvtx_label)
 
     def peek_group_for_forward(self):
         """Read the group's gathered forward weight(s) without consuming them in the chain.
@@ -2772,7 +3076,8 @@ class GTPShardedParam(torch.nn.Parameter):
 
     def finalize_group_grads(self, wgrads, nvtx_label=None):
         """Protocol: reduce-scatter the group's freshly computed weight grad(s)."""
-        return self.wgrad_reduce_scatter(wgrads, nvtx_label=nvtx_label)
+        owner = getattr(self, "_gtp_saved_weight_owner", self)
+        return owner.wgrad_reduce_scatter(wgrads, nvtx_label=nvtx_label)
 
     def _can_accumulate_wgrad(self) -> bool:
         """Eligibility, not state: opted in, and not on a graphed or ring-slot path.
@@ -2827,7 +3132,8 @@ class GTPShardedParam(torch.nn.Parameter):
 
     def grad_buffer(self):
         """Protocol: the wgrad accumulation scratch buffer for this weight."""
-        return self.get_wgrad_tensor()
+        owner = getattr(self, "_gtp_saved_weight_owner", self)
+        return owner.get_wgrad_tensor()
 
     def get_data_tensors(self):
         """Expose self as the lone data tensor for TE's offload-marking interface.
@@ -3030,6 +3336,8 @@ class GTPWeightCache:
             slot.buf = None
         self._pool.clear()
         self._total_bytes = 0
+        # The ledger keys buffers by id; dropped buffers' ids may be reused.
+        _GATHER_LEDGER.clear()
 
 
 def get_global_GTP_cache() -> GTPWeightCache:
@@ -3219,7 +3527,9 @@ class GTPEmbeddingWeight(torch.autograd.Function):
     def backward(ctx, grad_output):
         """Reduce-scatter the gradient back to this rank's vocab-dim shard."""
         (weight,) = ctx.saved_tensors
-        return weight.wgrad_reduce_scatter(grad_output)
+        # Autograd returns the lookup gradient in the weight dtype (BF16). Widen it to
+        # main_grad's dtype first, or the cross-rank sum rounds before FP32 main_grad sees it.
+        return weight.wgrad_reduce_scatter(weight.widen_wgrad_for_reduce_scatter(grad_output))
 
 
 def reset_gtp_state():
@@ -3238,6 +3548,7 @@ def reset_gtp_state():
     GTPShardedParam._link_tables_flushed = False
     GTPShardedParam._recompute_link_tables_flushed = False
     _GTP_GROUPED_BUF_PARITY_COUNTER.clear()
+    _GATHER_LEDGER.clear()
     # A backward that never reached the fence leaves entries pointing at a torn-down model, and
     # a surviving _buf would make the next iteration's first backward ADD onto a stale sum.
     for param in _GTP_PENDING_WGRAD_ACCUM:
