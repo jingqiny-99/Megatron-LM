@@ -988,6 +988,8 @@ def mtp_on_this_rank(
     vp_stage: Optional[int] = None,
     pp_group: Optional[torch.distributed.ProcessGroup] = None,
     vp_size: Optional[int] = None,
+    shifted_heads: bool = False,
+    include_loss_stage: bool = False,
 ) -> bool:
     """
     Check if there is MTP on the current rank.
@@ -999,7 +1001,9 @@ def mtp_on_this_rank(
             - Otherwise, checks all virtual pipeline ranks of the current pipeline rank. Returns
               True if any virtual sub-rank includes at least one MTP layer.
         - If no custom layout is provided, assumes all MTP layers (if any) are placed on the last
-          pipeline stage. The function returns True only on the last pipeline stage.
+          pipeline stage. A shifted ring builds the block on the penultimate stage.
+        - For data loading, include_loss_stage also requests token IDs and position IDs on
+          the shifted projection rank, including when losses derive labels from input IDs.
     """
     if layout is not None and hasattr(layout, "pipeline_model_parallel_layout"):
         # Backward-compat: some callers pass a TransformerConfig as the first
@@ -1007,6 +1011,10 @@ def mtp_on_this_rank(
         _config = layout
         layout = _config.pipeline_model_parallel_layout
         mtp_num_layers = _config.mtp_num_layers
+        shifted_heads = uses_split_mtp_heads(_config)
+        include_loss_stage = include_loss_stage or bool(
+            getattr(_config, "loop_ring_mtp_split_depth", 0)
+        )
     if layout is None and mtp_num_layers is None:
         # No MTP layers anywhere, so the pipeline rank is not needed.
         return False
@@ -1036,11 +1044,14 @@ def mtp_on_this_rank(
                     mtp_on_this_rank = True
                     break
     else:
-        # without custom PP layout, we only support put all of MTP layers on the last pipeline stage
+        # The shifted ring places the recurrent MTP block one PP hop before the loss.
         if mtp_num_layers is not None:
             if pp_size is None:
                 pp_size = parallel_state.get_pipeline_model_parallel_world_size()
-            mtp_on_this_rank = pp_rank == pp_size - 1
+            mtp_stage = pp_size - (2 if shifted_heads else 1)
+            mtp_on_this_rank = pp_rank == mtp_stage or (
+                include_loss_stage and pp_rank == pp_size - 1
+            )
             if mtp_on_this_rank and not ignore_virtual and vp_size not in (None, 1):
                 assert (
                     vp_stage is not None
@@ -1057,7 +1068,9 @@ def get_mtp_ranks(pp_ranks: List[int], config: TransformerConfig) -> List[int]:
     if config.mtp_num_layers is None:
         return []
     if config.pipeline_model_parallel_layout is None:
-        return [pp_ranks[-1]]
+        if getattr(config, "loop_ring_mtp_split_depth", 0):
+            return list(pp_ranks[-2:])
+        return [pp_ranks[-2 if uses_split_mtp_heads(config) else -1]]
     layout = config.pipeline_model_parallel_layout.layout
     for pp_rank in range(len(layout)):
         for vpp_rank in range(len(layout[pp_rank])):
@@ -1123,9 +1136,14 @@ def get_mtp_num_layers_to_build(
         if vp_size not in (None, 1):
             assert vp_stage is not None, "vp_stage must be passed if virtual pipeline is enabled"
         is_last_vp_stage = vp_size in (None, 1) or vp_stage == vp_size - 1
-        is_last_pp_stage = pp_rank == config.pipeline_model_parallel_size - 1
+        mtp_stage = config.pipeline_model_parallel_size - (2 if uses_split_mtp_heads(config) else 1)
+        split_depth = getattr(config, "loop_ring_mtp_split_depth", 0)
+        if split_depth and is_last_vp_stage and pp_rank == config.pipeline_model_parallel_size - 1:
+            return config.mtp_num_layers - split_depth
         num_layers_to_build = (
-            config.mtp_num_layers if is_last_pp_stage and is_last_vp_stage else 0
+            (split_depth or config.mtp_num_layers)
+            if pp_rank == mtp_stage and is_last_vp_stage
+            else 0
         ) or 0
     return num_layers_to_build
 
@@ -3540,20 +3558,7 @@ class MultiTokenPredictionBlock(MegatronModule):
         attn_res_sources: Optional[tuple] = None,
     ) -> MultiTokenPredictionInputs:
         """Prepare MTP inputs, including the batch-major, optionally SP-sharded padding mask."""
-        source_layout = (
-            cp_batch.boundary_layout
-            if cp_batch is not None
-            else (
-                self.config.linear_cp_layout
-                if getattr(self.config, "_linear_cp_layout_explicit", True)
-                else self.config.cp_partition_mode
-            )
-        )
-        target_layout = (
-            self.config.attention_cp_layout
-            if getattr(self.config, "_linear_cp_layout_explicit", True)
-            else source_layout
-        )
+        source_layout, target_layout = mtp_cp_layouts(self.config, cp_batch)
         runtime_cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
         assert runtime_cp_group is not None, "MTP requires a context-parallel group"
         runtime_tp_cp_group = resolve_tp_cp_group(
@@ -3783,6 +3788,7 @@ class MultiTokenPredictionBlock(MegatronModule):
         cp_layout_plan: Optional[THDCPLayoutPlan] = None,
         attn_res_sources: Optional[tuple] = None,
         sequence_roll_padding_mask: Optional[Tensor] = None,
+        prefix_packet: Optional[Tensor] = None,
     ) -> Tensor:
         """
         Perform the forward pass through all of the MTP modules.
@@ -3821,7 +3827,34 @@ class MultiTokenPredictionBlock(MegatronModule):
         else:
             hidden_states = hidden_states_list[offset]
 
-        if self.config.mtp_detach_heads:
+        split_depth = getattr(self.config, "loop_ring_mtp_split_depth", 0)
+        if split_depth and packed_seq_params is not None:
+            from megatron.core.transformer.experimental_attention_variant.dsa import (
+                split_mtp_forward_params,
+            )
+
+            packed_seq_params, packed_seq_params_by_layout = split_mtp_forward_params(
+                packed_seq_params, packed_seq_params_by_layout
+            )
+        depth_start = split_depth if prefix_packet is not None else 0
+        depth_end = (
+            split_depth if split_depth and prefix_packet is None else self.config.mtp_num_layers
+        )
+        prefix_key = None
+        received_kv = None
+        if prefix_packet is not None:
+            from megatron.core.transformer.loop.ring_mtp import unpack_mtp_prefix
+
+            hidden_states_list, received_kv = unpack_mtp_prefix(
+                prefix_packet,
+                depth_start,
+                self.config.hidden_size,
+                self.config.kv_lora_rank + self.config.qk_pos_emb_head_dim,
+                cp_group,
+            )
+            hidden_states = hidden_states_list[-1]
+
+        if self.config.mtp_detach_heads and not depth_start:
             hidden_states = hidden_states.detach()
             if attn_res_sources is not None:
                 # Keep the detach semantics: MTP depths must not backprop into
@@ -3888,7 +3921,23 @@ class MultiTokenPredictionBlock(MegatronModule):
             bind_sharing_carrier = dsa_forward_carrier_binder(
                 packed_seq_params, attention_mask, self.config, fresh=True
             )
-        for iteration in range(self.config.mtp_num_layers):
+        if split_depth:
+            shared_attention = (
+                self.layers[0].mtp_model_layer.layers[0].self_attention.core_attention
+            )
+            if depth_start:
+                from megatron.core.transformer.loop.ring_selector_p2p import (
+                    current_ring_selector_link,
+                )
+
+                assert received_kv is not None
+                indices, lengths = current_ring_selector_link().consume()
+                with bind_sharing_carrier():
+                    shared_attention.seed_remote_mtp_sharing(
+                        received_kv, indices, lengths, packed_seq_params, attention_mask
+                    )
+
+        for iteration in range(depth_end):
             layer_idx = 0 if self.mtp_use_repeated_layer else iteration
             if aligned_rows is not None:
                 input_ids = aligned_rows["input_ids"][iteration]
@@ -3932,6 +3981,24 @@ class MultiTokenPredictionBlock(MegatronModule):
                         return_sum=False,
                     )
                     padding_mask = ~valid_mask.transpose(0, 1).contiguous()
+
+            if iteration < depth_start:
+                if aligned_rows is None and decoder_input is None:
+                    input_ids, position_ids, padding_mask, mtp_input_mask, _ = self.layers[
+                        0
+                    ]._align_embedding_inputs(
+                        input_ids,
+                        position_ids,
+                        embedding,
+                        packed_seq_params,
+                        padding_mask,
+                        sequence_roll_context,
+                        iteration,
+                        mtp_input_mask,
+                        False,
+                        False,
+                    )
+                continue
 
             # Older HSM entries predict earlier targets than the newest entry. Roll
             # them once per depth so all candidates correspond to the same target.
@@ -4029,6 +4096,12 @@ class MultiTokenPredictionBlock(MegatronModule):
                     **alignment_kwargs,
                     **(extra_block_kwargs or {}),
                 )
+                if split_depth and iteration == 0:
+                    # Export in the producer depth scope so the first call's
+                    # graph-connected key survives later checkpoint consumers.
+                    prefix_key, _, _ = shared_attention.get_mtp_checkpoint_tensors(
+                        packed_seq_params, attention_mask
+                    )
             hidden_states, input_ids, position_ids, padding_mask, mtp_input_mask = layer_outputs
 
             if hidden_state_mixing_enabled:
@@ -4039,6 +4112,12 @@ class MultiTokenPredictionBlock(MegatronModule):
                 hidden_states_list.append(self.layers[layer_idx]._postprocess(hidden_states))
             else:
                 hidden_states_list.append(hidden_states)
+
+        if split_depth and not depth_start:
+            from megatron.core.transformer.loop.ring_mtp import pack_mtp_prefix
+
+            assert prefix_key is not None
+            return pack_mtp_prefix(hidden_states_list, prefix_key, cp_group)
 
         # concat the hidden states of all mtp layers
         hidden_states = torch.cat(hidden_states_list, dim=0)
@@ -4072,4 +4151,11 @@ class MultiTokenPredictionBlock(MegatronModule):
             )
             replace_prefix_for_sharding(layer_sharded_state_dict, state_dict_prefix, sharded_prefix)
             sharded_state_dict.update(layer_sharded_state_dict)
+        if (
+            getattr(self.config, "loop_ring_mtp_split_depth", 0)
+            and self.pp_rank == self.config.pipeline_model_parallel_size - 1
+        ):
+            from megatron.core.transformer.loop.mtp_replica import mark_pipeline_checkpoint_replica
+
+            mark_pipeline_checkpoint_replica(sharded_state_dict)
         return sharded_state_dict
