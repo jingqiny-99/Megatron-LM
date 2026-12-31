@@ -64,6 +64,8 @@ class BufferKey:
     grad_dtype: torch.dtype
     is_expert_parallel: bool
     is_managed_by_layer_wise_optimizer: bool = False
+    # Full dense replicas have a different reduction and optimizer ownership group.
+    gtp_replicated_optimizer_sharded: bool = False
 
 
 @dataclass

@@ -124,7 +124,14 @@ def copy_gtp_attributes(destination, source):
     dedup tags for ``param_is_not_gtp_duplicate``, the checkpoint replica group, and
     ``pad_length``/``group`` for ``gtp_local_pad_zero_count``. The latter two must both be
     present or padding exclusion silently returns 0."""
-    for attr in ("is_gtp_weight_remat", "allreduce", "gtp_replica_group", "pad_length", "group"):
+    for attr in (
+        "is_gtp_weight_remat",
+        "allreduce",
+        "gtp_replica_group",
+        "pad_length",
+        "group",
+        "gtp_replicated_optimizer_sharded",
+    ):
         if hasattr(source, attr):
             setattr(destination, attr, getattr(source, attr))
 
@@ -141,7 +148,12 @@ def param_is_not_gtp_duplicate(param, gtp_group=None, expert_gtp_group=None):
     module's ``gtp_remat`` group in its HyperCommGrid and never initializes the MPU globals)
     reads rank 0 on every rank there, which keeps every replicated param on every peer.
     """
-    if getattr(param, "is_gtp_weight_remat", False):
+    # Only optimizer-owned tensors are passed by grad-norm and zero-count callers.
+    # With full-domain ownership a replicated weight has a single state/gradient
+    # owner, which need not be GTP rank zero.
+    if getattr(param, "is_gtp_weight_remat", False) or getattr(
+        param, "gtp_replicated_optimizer_sharded", False
+    ):
         return True
     is_expert = not getattr(param, "allreduce", True)
     group = expert_gtp_group if is_expert else gtp_group

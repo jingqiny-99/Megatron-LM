@@ -37,6 +37,7 @@ from ..fp8_utils import (
     is_grouped_mxfp8tensor,
     is_grouped_tensor,
     is_grouped_tensor_with_quantized_storage,
+    is_layerwise_fp8_param,
     is_mxfp8tensor,
     modify_grouped_tensor_rowwise_storage,
     modify_underlying_storage,
@@ -310,6 +311,11 @@ class _ParamAndGradBucketGroup:
                 self.param_to_bucket[param] = bucket
                 self.params.add(param)
 
+        # PP copies of a recurrent block can have different optimizer shard layouts.
+        # Keep its full DP-reduced gradient for the subsequent cross-pipeline SUM.
+        self.has_pipeline_shared_mtp = any(
+            getattr(p, "pipeline_shared_mtp", False) for p in self.params
+        )
         self.next_param_gather_bucket_group = None
         # Set in DistributedDataParallel.__init__ when reduce_scatter_with_fp32_accumulation is on:
         # points to the bucket group whose grad-reduce was dispatched immediately before mine in
@@ -584,7 +590,7 @@ class _ParamAndGradBucketGroup:
                 bucket_is_fp8 = bool(
                     decouple
                     and bucket.params_list
-                    and any(is_float8tensor(p) for p in bucket.params_list)
+                    and any(is_layerwise_fp8_param(p) for p in bucket.params_list)
                 )
                 # TODO(perf, blockwise-only): blockwise could gather the owner's fp8 rowwise data
                 # (~2x less comm) + its small scale_inv and rebuild columnwise via transpose
@@ -603,6 +609,11 @@ class _ParamAndGradBucketGroup:
 
                 local_size = bucket.layerwise_param_flat_sizes[local_rank]
                 total_gather_size = sum(bucket.layerwise_param_flat_sizes)
+                if (
+                    getattr(self.ddp_config, "gtp_shard_replicated_optimizer", False)
+                    and len(bucket.layerwise_param_flat_sizes) != dp_size
+                ):
+                    raise RuntimeError("LayerWise owner count does not match the gather group")
 
                 # Reuse grad_data as the all_gather receive buffer; it is idle
                 # during forward and grad_dtype.element_size >= param_dtype.
@@ -786,6 +797,7 @@ class _ParamAndGradBucketGroup:
         communication call. When ddp_config.overlap_grad_reduce is set to False, makes
         synchronous call.
         """
+        force_all_reduce = force_all_reduce or self.has_pipeline_shared_mtp
         if self.is_first_batch and self.grad_reduce_handle is not None:
             # Make this start_grad_sync call a no-op if in first batch and collective has
             # already been dispatched.
@@ -1065,6 +1077,20 @@ class _ParamAndGradBucketGroup:
             self.per_param_grad_ready_counts[param] += 1
             # If all params in bucket group have grads available, issue communication call.
             if not self.is_first_batch:
+                # More grad-ready calls than in the first batch (e.g. a weight used more often
+                # than then, ready once per use): the sync below either never starts, or
+                # started at the golden count and this use's gradient missed it. Fail here
+                # instead of at finish_grad_sync, or not at all.
+                if self.per_param_grad_ready_counts[
+                    param
+                ] > self.golden_per_param_grad_ready_counts.get(param, 0):
+                    raise RuntimeError(
+                        f"A parameter of shape {tuple(param.shape)} became grad-ready "
+                        f"{self.per_param_grad_ready_counts[param]} times in this batch's last "
+                        f"microbatch, more than the "
+                        f"{self.golden_per_param_grad_ready_counts.get(param, 0)} times of the "
+                        "first batch (overlap_grad_reduce needs the same count every batch)"
+                    )
                 if self.per_param_grad_ready_counts == self.golden_per_param_grad_ready_counts:
                     assert len(self.per_param_grad_ready_counts) == len(self.params)
                     self.start_grad_sync(force_all_reduce=force_all_reduce)
@@ -1074,10 +1100,11 @@ def group_params_for_buffers(
     params: List[torch.nn.Parameter],
     grad_reduce_in_fp32: bool,
     merge_layerwise_fp8_grads: bool = False,
+    gtp_shard_replicated_optimizer: bool = False,
 ) -> Dict['BufferKey', Tuple[List[torch.nn.Parameter], List[int]]]:
     """Group parameters by buffer identity for buffer allocation.
 
-    Each distinct buffer is identified by a BufferKey with three dimensions:
+    Each distinct buffer is identified by a BufferKey with these dimensions:
     - param_dtype: storage dtype (torch.uint8 for FP8/NVFP4 parameters, else param.dtype).
     - grad_dtype: gradient reduction dtype (torch.float if grad_reduce_in_fp32, else param.dtype).
     - is_expert_parallel: whether the parameter uses the expert topology (param.allreduce == False),
@@ -1094,6 +1121,8 @@ def group_params_for_buffers(
         grad_reduce_in_fp32: Whether gradients are reduced in FP32.
         merge_layerwise_fp8_grads: Decouple layout only — merge LayerWise (Muon) fp8 grads with
             their bf16 siblings into one fp32 all_reduce buffer (see below).
+        gtp_shard_replicated_optimizer: Place replicated dense parameters in their own
+            buffer for reduction and optimizer ownership over DP x CP x GTP.
 
     Returns:
         Dict mapping BufferKey to (params_list, param_indices).
@@ -1120,13 +1149,22 @@ def group_params_for_buffers(
         # share ONE fp32 all_reduce buffer; a split uint8/bf16 reduction diverges ~1 ULP from OFF.
         if (
             merge_layerwise_fp8_grads
-            and is_float8tensor(param)
+            and is_layerwise_fp8_param(param)
             and is_managed_by_layer_wise_optimizer
         ):
             param_dtype = param.dtype
 
+        full_replica = (
+            gtp_shard_replicated_optimizer
+            and not is_expert_parallel
+            and not getattr(param, 'is_gtp_weight_remat', False)
+        )
         key = BufferKey(
-            param_dtype, grad_dtype, is_expert_parallel, is_managed_by_layer_wise_optimizer
+            param_dtype,
+            grad_dtype,
+            is_expert_parallel,
+            is_managed_by_layer_wise_optimizer,
+            gtp_replicated_optimizer_sharded=full_replica,
         )
         param_list = key_to_params.get(key, [])
         param_list.append(param)
@@ -1135,7 +1173,11 @@ def group_params_for_buffers(
         # Use param.dtype (not param_dtype) so FP8/NVFP4 params share offsets with their
         # logical high-precision dtype, needed for checkpoint compatibility.
         offset_key = BufferKey(
-            param.dtype, grad_dtype, is_expert_parallel, is_managed_by_layer_wise_optimizer
+            param.dtype,
+            grad_dtype,
+            is_expert_parallel,
+            is_managed_by_layer_wise_optimizer,
+            gtp_replicated_optimizer_sharded=full_replica,
         )
         offset = dtype_to_offsets.get(offset_key, 0)
         dtype_to_offsets[offset_key] = offset + 1
@@ -2143,7 +2185,9 @@ def partition_buckets(
             getattr(param, 'is_managed_by_layer_wise_optimizer', False) == is_layerwise_owned
             for param in buffer.params
         )
-        buffers_by_optimizer_owner.setdefault(is_layerwise_owned, []).append(buffer)
+        # Even a forced single bucket group must use one collective communicator.
+        owner = (is_layerwise_owned, id(getattr(buffer, "data_parallel_group", None)))
+        buffers_by_optimizer_owner.setdefault(owner, []).append(buffer)
         num_fp8_buffers += int(buffer.param_dtype == torch.uint8)
 
     should_partition_by_owner = len(buffers_by_optimizer_owner) > 1 and (
