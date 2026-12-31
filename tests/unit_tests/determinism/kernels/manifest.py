@@ -410,7 +410,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="fused_mla_yarn_rope",
         sources=("megatron/core/fusions/fused_mla_yarn_rope_apply.py",),
-        tests=(K + "test_fused_triton_kernels.py",),
+        tests=(K + "test_glm54_dsa.py", K + "test_fused_triton_kernels.py"),
         kind="triton",
         notes="Elementwise rotations under timing-based triton.autotune; fwd+bwd replay in sbhd and thd.",
     ),
@@ -1055,6 +1055,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/absorbed_mla.py",
         ),
         tests=(
+            K + "test_glm54_dsa.py",
             K + "test_fused_triton_kernels.py",
             K + "test_te_wrappers.py",
             R + 'test_mla_replay.py',
@@ -1072,7 +1073,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="dsa_indexer_weights_projection",
         sources=("megatron/core/transformer/experimental_attention_variant/dsa.py",),
-        tests=(K + "test_te_wrappers.py",),
+        tests=(K + "test_glm54_dsa.py", K + "test_te_wrappers.py"),
         kind="dispatch",
         notes="Dispatches the non-quantized FP32 indexer projection to TE general_gemm when "
         "supported or FP32 torch.mm otherwise; the replay covers both forward routes and the "
@@ -1266,9 +1267,23 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "numerical CP parity is covered by test_dsv4_packed_cp.py.",
     ),
     KernelEntry(
+        name="glm54_dsa_kernels",
+        sources=(
+            "megatron/core/transformer/experimental_attention_variant/direct_query_rope.py",
+            "megatron/core/transformer/experimental_attention_variant/dsa_masking.py",
+        ),
+        tests=(K + "test_glm54_dsa.py",),
+        kind="triton",
+        notes="Packed direct Q and dQ projection, CP rotary addressing, and private row clears.",
+    ),
+    KernelEntry(
         name="dsa_dispatch",
         sources=("megatron/core/transformer/experimental_attention_variant/dsa.py",),
-        tests=(K + "test_fused_triton_kernels.py", R + 'test_indexer_replay.py'),
+        tests=(
+            K + "test_glm54_dsa.py",
+            K + "test_fused_triton_kernels.py",
+            R + 'test_indexer_replay.py',
+        ),
         kind="dispatch",
         notes="DSA weights projection dispatches Transformer Engine general_gemm when available; "
         "replay covers the selected GEMM, deterministic torch fallback, and chunked KPool top-k.",

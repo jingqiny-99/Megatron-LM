@@ -765,7 +765,28 @@ class AbsorbedMLASelfAttention(Attention):
             q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
             k_up_weight, _ = self._get_kv_up_weights()
 
-            if not self.use_rope:
+            if getattr(self.config, "loop_direct_query_rope", False):
+                # Keep this inside the same selective checkpoint. The K weight
+                # is the original strided view of the combined K/V parameter.
+                if not (
+                    thd_packed_seq
+                    and use_fused_rope
+                    and cu_seqlens_q is not None
+                    and packed_seq_params.cp_partition_mode == "zigzag"
+                ):
+                    raise ValueError("Direct query RoPE requires fused packed zigzag MLA")
+                from . import direct_query_rope
+
+                q_absorbed = direct_query_rope.fused_mla_project_query_rope(
+                    q,
+                    k_up_weight,
+                    rotary_pos_cos,
+                    rotary_pos_sin,
+                    cu_seqlens_q,
+                    effective_cp_group.rank(),
+                    effective_cp_group.size(),
+                )
+            elif not self.use_rope:
                 q_absorbed = head_batched_matmul(q, k_up_weight)
                 assert q_absorbed.size(-1) == self.config.kv_lora_rank
             elif use_fused_rope:
